@@ -27,7 +27,7 @@ fn main() {
 }
 
 fn install() -> Result<(), String> {
-    println!("Installing Wonderful Indonesia Wallpaper …");
+    println!("Installing Wonderful Indonesia Wallpaper v{} …", env!("CARGO_PKG_VERSION"));
 
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

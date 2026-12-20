@@ -4522,9 +4522,9 @@ impl DailyDesktop {
                 // the right so a long status message is truncated instead of
                 // running under them.
                 let right_w = if self.update_available.is_some() {
-                    260.0_f32
+                    310.0_f32
                 } else {
-                    150.0
+                    200.0
                 }
                 .min(ui.available_width() * 0.6);
                 ui.allocate_ui_with_layout(
@@ -4558,6 +4558,13 @@ impl DailyDesktop {
                     egui::Layout::right_to_left(egui::Align::Center),
                     |ui| {
                         ui.add_space(18.0);
+                        // Version tag, small and muted, in the corner.
+                        ui.label(
+                            egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                                .font(regular(11.0))
+                                .color(p.secondary),
+                        );
+                        ui.add_space(14.0);
                         // History: plain secondary text with a chevron.
                         let font = regular(12.0);
                         let galley = ui.painter().layout_no_wrap(

@@ -11,6 +11,7 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/logo.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     generate_feed_payload();
 
@@ -33,11 +34,22 @@ fn main() {
     let rc_path = out_dir.join("app_icon.rc");
     let res_path = out_dir.join("app_icon.res");
     let icon_escaped = icon.display().to_string().replace('\\', "\\\\");
+    // The exe's Properties dialog should show the real version, not 1.0.0.0.
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let mut parts = version
+        .split(['.', '-', '+'])
+        .map(|p| p.parse::<u16>().unwrap_or(0));
+    let (v0, v1, v2, v3) = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
     let rc_text = format!(
         "1 ICON \"{icon_escaped}\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 1,0,0,0\n\
-         PRODUCTVERSION 1,0,0,0\n\
+         FILEVERSION {v0},{v1},{v2},{v3}\n\
+         PRODUCTVERSION {v0},{v1},{v2},{v3}\n\
          BEGIN\n\
            BLOCK \"StringFileInfo\"\n\
            BEGIN\n\
@@ -45,6 +57,8 @@ fn main() {
              BEGIN\n\
                VALUE \"ProductName\", \"Wonderful Indonesia Wallpaper\"\n\
                VALUE \"FileDescription\", \"Wonderful Indonesia Wallpaper\"\n\
+               VALUE \"FileVersion\", \"{version}\"\n\
+               VALUE \"ProductVersion\", \"{version}\"\n\
                VALUE \"OriginalFilename\", \"daily_desktop.exe\"\n\
              END\n\
            END\n\
