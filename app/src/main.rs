@@ -4074,10 +4074,7 @@ impl DailyDesktop {
             let fav_count = self.favorites.len();
             let items = [
                 (format!("All ({total})"), !self.show_favorites_only),
-                (
-                    format!("Favourites ({fav_count})"),
-                    self.show_favorites_only || self.favourites_view,
-                ),
+                (format!("Favourites ({fav_count})"), self.show_favorites_only),
             ];
             match segmented(ui, egui::Id::new("filter_seg"), &items) {
                 Some(0) => self.show_favorites_only = false,
