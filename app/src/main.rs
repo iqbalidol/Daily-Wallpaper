@@ -20,6 +20,9 @@ const MIN_SIZE: [f32; 2] = [480.0, 640.0];
 
 /// A library entry with this address means "pictures added from this PC".
 const LOCAL_SOURCE: &str = "local://images";
+/// Pseudo-address of the virtual Favourites gallery: it gathers the marked
+/// pictures from every gallery and never downloads anything itself.
+const FAV_SOURCE: &str = "fav://images";
 /// Installed feed files are addressed with this pseudo-URL prefix: the file
 /// named after it lives in `feeds\` next to the exe (or the exe folder for
 /// older installs), so `sample://yogya.json` = `feeds\yogya.json`.
@@ -33,6 +36,8 @@ const SAMPLE_FEED_NAME: &str = "Yogyakarta";
 const MAX_LOCAL_IMAGES: usize = 20;
 const MAX_LOCAL_PER_PICK: usize = 10;
 const MAX_LOCAL_FILE_BYTES: u64 = 30 * 1024 * 1024;
+/// How many favourite pictures the Favourites gallery loads at once.
+const MAX_FAVOURITES_SHOWN: usize = 30;
 
 // ---------------------------------------------------------------------------
 // Update check
@@ -656,6 +661,91 @@ fn fetch_local_images(paths: Vec<String>, cancel: Arc<AtomicBool>, tx: Sender<Ne
         if !cancel.load(Ordering::Relaxed) {
             let _ = tx.send(NetMsg::FeedFinished);
         }
+    });
+}
+
+/// A favourite picture resolved to something readable on this machine.
+enum FavouriteSource {
+    /// A picture added from this PC (absolute path).
+    Local(String),
+    /// An entry of one of the feeds' disk caches.
+    Cached(CacheIndexEntry),
+}
+
+/// Load the favourite pictures that are already on this machine (disk cache
+/// or local files) and stream them to the app. Nothing is downloaded: a
+/// favourite whose picture was never saved is simply skipped.
+fn fetch_favourite_images(
+    favourites: Vec<String>,
+    local_images: Vec<String>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<NetMsg>,
+) {
+    std::thread::spawn(move || {
+        // Every feed's cache index, keyed by picture URL.
+        let mut cached: std::collections::HashMap<String, CacheIndexEntry> =
+            std::collections::HashMap::new();
+        if let Ok(rd) = std::fs::read_dir(cache_dir()) {
+            for f in rd.flatten() {
+                let name = f.file_name().to_string_lossy().to_string();
+                if !(name.starts_with("index_") && name.ends_with(".json")) {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(f.path()) else {
+                    continue;
+                };
+                let Ok(idx) = serde_json::from_str::<CacheIndex>(&text) else {
+                    continue;
+                };
+                for entry in idx.entries {
+                    cached.entry(entry.url.clone()).or_insert(entry);
+                }
+            }
+        }
+
+        // Resolve in the saved order, skipping pictures not on this machine.
+        let mut sources: Vec<FavouriteSource> = Vec::new();
+        for url in favourites {
+            if sources.len() >= MAX_FAVOURITES_SHOWN {
+                break;
+            }
+            if local_images.iter().any(|p| p == &url) && std::path::Path::new(&url).is_file() {
+                sources.push(FavouriteSource::Local(url));
+            } else if let Some(entry) = cached.get(&url) {
+                if cache_dir().join(&entry.file).is_file() {
+                    sources.push(FavouriteSource::Cached(entry.clone()));
+                }
+            }
+        }
+
+        let total = sources.len();
+        for (index, source) in sources.into_iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let item = match source {
+                FavouriteSource::Local(path) => load_local_image(&path).ok(),
+                FavouriteSource::Cached(e) => std::fs::read(cache_dir().join(&e.file))
+                    .ok()
+                    .and_then(|bytes| decode_image(e.url, e.title, e.copyright, bytes).ok()),
+            };
+            if let Some(item) = item {
+                if tx
+                    .send(NetMsg::CachedEntry {
+                        wallpaper: item.into_wallpaper(),
+                        index,
+                        total,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            if index + 1 < total {
+                std::thread::sleep(Duration::from_millis(FETCH_PAUSE_MS));
+            }
+        }
+        let _ = tx.send(NetMsg::FeedFinished);
     });
 }
 
@@ -2494,6 +2584,8 @@ struct DailyDesktop {
     apply_history: Vec<String>,
     /// Small app logo drawn in the title bar.
     logo_texture: Option<TextureHandle>,
+    /// Whether the virtual Favourites gallery is showing.
+    favourites_view: bool,
     /// Whether the window was already clamped/centred on the monitor once.
     screen_positioned: bool,
     /// Newer release found by the background check (badge in the status bar).
@@ -2655,6 +2747,7 @@ impl DailyDesktop {
             monitors_loaded: false,
             display_target: None,
             gallery_chosen,
+            favourites_view: false,
             apply_history: Vec::new(),
             logo_texture: None,
             screen_positioned: false,
@@ -3002,6 +3095,7 @@ impl DailyDesktop {
         }
         let idx = self.ensure_local_source();
         self.active_feed = Some(idx);
+        self.favourites_view = false;
         self.clear_wallpapers();
         self.list_source = LOCAL_SOURCE.to_string();
         self.selected = 0;
@@ -3075,6 +3169,7 @@ impl DailyDesktop {
 
     /// Show one gallery from the library, or an empty list when `None`.
     fn open_gallery(&mut self, idx: Option<usize>) {
+        self.favourites_view = false;
         // Drop any fetch still in progress so its images can't mix in.
         self.cancel_fetch();
         self.active_feed = idx;
@@ -3092,6 +3187,17 @@ impl DailyDesktop {
                 self.persist(self.cur_window_size);
             }
         }
+    }
+
+    /// Show the virtual Favourites gallery: every marked picture that is
+    /// already on this machine (saved cache or local files).
+    fn open_favourites(&mut self) {
+        self.favourites_view = true;
+        self.active_feed = None;
+        self.clear_wallpapers();
+        self.list_source = FAV_SOURCE.to_string();
+        self.selected = 0;
+        self.start_favourites_fetch();
     }
 
     fn apply_selected(&mut self) {
@@ -3325,6 +3431,31 @@ impl DailyDesktop {
         fetch_local_images(self.local_images.clone(), cancel, tx);
     }
 
+    /// Load the favourite pictures already saved on this machine, off the UI
+    /// thread. Nothing is downloaded in this phase.
+    fn start_favourites_fetch(&mut self) {
+        self.cancel_fetch();
+        if self.favorites.is_empty() {
+            self.say("No favourites yet — tap the star on any picture.");
+            return;
+        }
+        self.preserve_selected_title = None;
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.net_rx = Some(rx);
+        self.fetch_cancel = Some(Arc::clone(&cancel));
+        self.fetching = true;
+        self.replacing_list_for_fetch = true;
+        self.cached_list_started = false;
+        self.pending_feed.clear();
+        self.pending_feed_url = FAV_SOURCE.to_string();
+        self.say(format!(
+            "Loading favourites ({} marked)…",
+            self.favorites.len()
+        ));
+        fetch_favourite_images(self.favorites.clone(), self.local_images.clone(), cancel, tx);
+    }
+
     fn poll_net(&mut self, ctx: &egui::Context) {
         loop {
             let msg = match &self.net_rx {
@@ -3366,9 +3497,15 @@ impl DailyDesktop {
                         if index + 1 == total {
                             let n = self.wallpapers.len();
                             if n > 0 {
-                                self.say(format!(
-                                    "Showing {n} saved image(s) while the source re-checks…"
-                                ));
+                                if self.pending_feed_url == FAV_SOURCE {
+                                    self.say(format!(
+                                        "Showing {n} favourite(s) saved on this PC."
+                                    ));
+                                } else {
+                                    self.say(format!(
+                                        "Showing {n} saved image(s) while the source re-checks…"
+                                    ));
+                                }
                             }
                         }
                         one_per_frame = self.window_visible;
@@ -3461,6 +3598,10 @@ impl DailyDesktop {
                         }
                         self.pending_feed.clear();
                         self.say(format!("Got {count} image(s) from your source."));
+                    } else if self.pending_feed_url == FAV_SOURCE {
+                        if !self.cached_list_started {
+                            self.say("No saved favourite pictures are available yet.");
+                        }
                     } else {
                         self.say("The source answered but no images loaded — keeping current ones.");
                     }
@@ -3567,6 +3708,9 @@ impl DailyDesktop {
 
     /// Name of the active gallery, as shown in the dropdown and the caption.
     fn current_gallery_name(&self) -> String {
+        if self.favourites_view {
+            return "Favourites".to_string();
+        }
         self.active_feed
             .map(|i| {
                 if self.feed_library[i].url == LOCAL_SOURCE {
@@ -3804,6 +3948,15 @@ impl DailyDesktop {
                 &current_name,
                 |ui| {
                     let mut chosen = None;
+                    if ui
+                        .selectable_label(
+                            self.favourites_view,
+                            format!("Favourites ({})", self.favorites.len()),
+                        )
+                        .clicked()
+                    {
+                        chosen = Some(None);
+                    }
                     for i in 0..self.feed_library.len() {
                         let name = self.feed_library[i].name.clone();
                         let label = if self.feed_library[i].url == LOCAL_SOURCE {
@@ -3812,23 +3965,31 @@ impl DailyDesktop {
                             name
                         };
                         if ui
-                            .selectable_label(self.active_feed == Some(i), label)
+                            .selectable_label(
+                                !self.favourites_view && self.active_feed == Some(i),
+                                label,
+                            )
                             .clicked()
                         {
-                            chosen = Some(i);
+                            chosen = Some(Some(i));
                         }
                     }
                     chosen
                 },
             );
-            if let Some(Some(i)) = chosen {
-                // The person picked a gallery: stop defaulting to the first one.
-                self.gallery_chosen = true;
-                // Swap to this source right away (the loading placeholder keeps
-                // the layout steady). Its saved images are decoded on a worker
-                // thread and appear as they are ready, followed by the fresh
-                // feed.
-                self.open_gallery(Some(i));
+            if let Some(Some(choice)) = chosen {
+                match choice {
+                    None => self.open_favourites(),
+                    Some(i) => {
+                        // The person picked a gallery: stop defaulting to the first one.
+                        self.gallery_chosen = true;
+                        // Swap to this source right away (the loading placeholder
+                        // keeps the layout steady). Its saved images are decoded on
+                        // a worker thread and appear as they are ready, followed by
+                        // the fresh feed.
+                        self.open_gallery(Some(i));
+                    }
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dots = dots_button(ui);
@@ -3909,34 +4070,33 @@ impl DailyDesktop {
         let p = palette(ui);
         ui.horizontal(|ui| {
             let total = self.wallpapers.len();
-            let fav_count = self
-                .wallpapers
-                .iter()
-                .filter(|w| {
-                    w.url
-                        .as_deref()
-                        .map(|u| self.is_favorite(u))
-                        .unwrap_or(false)
-                })
-                .count();
+            // Across every gallery, matching what the Favourites gallery shows.
+            let fav_count = self.favorites.len();
             let items = [
                 (format!("All ({total})"), !self.show_favorites_only),
-                (format!("Favourites ({fav_count})"), self.show_favorites_only),
+                (
+                    format!("Favourites ({fav_count})"),
+                    self.show_favorites_only || self.favourites_view,
+                ),
             ];
             match segmented(ui, egui::Id::new("filter_seg"), &items) {
                 Some(0) => self.show_favorites_only = false,
                 Some(1) => {
-                    self.show_favorites_only = true;
-                    if !self.wallpapers.is_empty()
-                        && !self.passes_filter(&self.wallpapers[self.selected])
-                    {
-                        if let Some(pos) = self.wallpapers.iter().position(|w| {
-                            w.url
-                                .as_deref()
-                                .map(|u| self.is_favorite(u))
-                                .unwrap_or(false)
-                        }) {
-                            self.selected = pos;
+                    if !self.favourites_view {
+                        self.open_favourites();
+                    } else {
+                        self.show_favorites_only = true;
+                        if !self.wallpapers.is_empty()
+                            && !self.passes_filter(&self.wallpapers[self.selected])
+                        {
+                            if let Some(pos) = self.wallpapers.iter().position(|w| {
+                                w.url
+                                    .as_deref()
+                                    .map(|u| self.is_favorite(u))
+                                    .unwrap_or(false)
+                            }) {
+                                self.selected = pos;
+                            }
                         }
                     }
                 }
@@ -4886,6 +5046,7 @@ impl DailyDesktop {
                     url: url.clone(),
                 });
                 self.active_feed = Some(self.feed_library.len() - 1);
+                self.favourites_view = false;
                 self.persist(self.cur_window_size);
                 self.say(format!("Added “{name}” to the library."));
                 self.start_fetch(url);
