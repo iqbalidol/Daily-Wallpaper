@@ -2,8 +2,9 @@
 //! Wonderful Indonesia Wallpaper — a Bing Wallpaper–style app.
 //! Automatically changes the Windows wallpaper on a set schedule.
 //! The image source is decided centrally: point the app at a backend URL
-//! that serves a JSON feed of images, and it will use those. Until a feed
-//! is reachable it falls back to a set of built-in, generated wallpapers.
+//! that serves a JSON feed of images, and it will use those. The galleries
+//! bundled in `Gallery\*.json` are embedded at build time and always
+//! available as samples.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -23,9 +24,11 @@ const LOCAL_SOURCE: &str = "local://images";
 /// named after it lives in `feeds\` next to the exe (or the exe folder for
 /// older installs), so `sample://yogya.json` = `feeds\yogya.json`.
 const SAMPLE_PREFIX: &str = "sample://";
-/// Built-in sample gallery, read from the bundled yogya.json.
-const YOGYA_SOURCE: &str = "sample://yogya.json";
-const SAMPLE_FEED_NAME: &str = "Galeri Yogya";
+// Feed lists embedded at build time (`Gallery\*.json`), so every bundled
+// gallery is available even when the app runs without the installer.
+include!(concat!(env!("OUT_DIR"), "/payload_feeds.rs"));
+/// Display name of the bundled Jogja gallery (`yogya.json`).
+const SAMPLE_FEED_NAME: &str = "Yogyakarta";
 /// Keep local picture sets small: every one is decoded and kept as a texture.
 const MAX_LOCAL_IMAGES: usize = 20;
 const MAX_LOCAL_PER_PICK: usize = 10;
@@ -82,7 +85,7 @@ struct Wallpaper {
     title: String,
     copyright: String,
     image: ColorImage,
-    /// Address this image came from (None for the built-in scenes). Used as
+    /// Address this image came from (None for images without one). Used as
     /// the stable key for favourites and for hiding deleted images.
     url: Option<String>,
     /// Original, untouched file bytes when the source image was small enough
@@ -150,127 +153,6 @@ impl Wallpaper {
         }
         self.texture.as_ref().unwrap().clone()
     }
-}
-
-/// Generate one of the built-in wallpapers: a soft gradient scene with a
-/// sun / moon disc and rolling hills, in a few palettes. These are neutral
-/// placeholders so the app works before any backend feed is configured.
-fn builtin_wallpaper(variant: usize, w: usize, h: usize) -> (ColorImage, String, String, String) {
-    let (top, bottom, sun, hills): (Color32, Color32, Color32, [Color32; 3]) = match variant % 6 {
-        0 => (
-            Color32::from_rgb(0x2b, 0x4a, 0x8b),
-            Color32::from_rgb(0xf2, 0x9c, 0x5f),
-            Color32::from_rgb(0xff, 0xd9, 0x8a),
-            [
-                Color32::from_rgb(0x8a, 0x4d, 0x2e),
-                Color32::from_rgb(0x6d, 0x3a, 0x24),
-                Color32::from_rgb(0x4f, 0x29, 0x1a),
-            ],
-        ),
-        1 => (
-            Color32::from_rgb(0x0b, 0x1e, 0x3a),
-            Color32::from_rgb(0x1f, 0x4e, 0x79),
-            Color32::from_rgb(0xe8, 0xee, 0xf7),
-            [
-                Color32::from_rgb(0x14, 0x33, 0x52),
-                Color32::from_rgb(0x0e, 0x26, 0x40),
-                Color32::from_rgb(0x08, 0x1a, 0x2e),
-            ],
-        ),
-        2 => (
-            Color32::from_rgb(0x7a, 0x3b, 0x69),
-            Color32::from_rgb(0xf2, 0x6b, 0x4e),
-            Color32::from_rgb(0xff, 0xc4, 0x7e),
-            [
-                Color32::from_rgb(0x4a, 0x22, 0x4f),
-                Color32::from_rgb(0x38, 0x19, 0x3c),
-                Color32::from_rgb(0x27, 0x12, 0x2a),
-            ],
-        ),
-        3 => (
-            Color32::from_rgb(0x1e, 0x6e, 0x5a),
-            Color32::from_rgb(0xa8, 0xd5, 0x8b),
-            Color32::from_rgb(0xf5, 0xf3, 0xc4),
-            [
-                Color32::from_rgb(0x17, 0x54, 0x45),
-                Color32::from_rgb(0x11, 0x3e, 0x33),
-                Color32::from_rgb(0x0b, 0x2a, 0x23),
-            ],
-        ),
-        4 => (
-            Color32::from_rgb(0x33, 0x37, 0x3d),
-            Color32::from_rgb(0x8c, 0x95, 0xa1),
-            Color32::from_rgb(0xd9, 0xde, 0xe6),
-            [
-                Color32::from_rgb(0x4a, 0x50, 0x59),
-                Color32::from_rgb(0x38, 0x3d, 0x45),
-                Color32::from_rgb(0x27, 0x2b, 0x31),
-            ],
-        ),
-        _ => (
-            Color32::from_rgb(0x8b, 0x2f, 0x3c),
-            Color32::from_rgb(0xf2, 0xa9, 0x4b),
-            Color32::from_rgb(0xff, 0xe1, 0x9a),
-            [
-                Color32::from_rgb(0x5c, 0x1e, 0x33),
-                Color32::from_rgb(0x45, 0x16, 0x27),
-                Color32::from_rgb(0x30, 0x0f, 0x1c),
-            ],
-        ),
-    };
-
-    let names = [
-        ("Amber Horizon", "Built-in sample scene"),
-        ("Quiet Night", "Built-in sample scene"),
-        ("Ember Dusk", "Built-in sample scene"),
-        ("Green Valley", "Built-in sample scene"),
-        ("Silver Morning", "Built-in sample scene"),
-        ("Crimson Tide", "Built-in sample scene"),
-    ];
-    let (title, sub) = names[variant % 6];
-
-    let mut img = ColorImage::new([w, h], Color32::BLACK);
-    let wf = w as f32;
-    let hf = h as f32;
-    let sun_cx = wf * (0.30 + 0.08 * variant as f32);
-    let sun_cy = hf * 0.34;
-    let sun_r = hf * 0.16;
-
-    for y in 0..h {
-        let t = y as f32 / hf;
-        // vertical gradient
-        let base = lerp_color(top, bottom, t);
-        for x in 0..w {
-            let mut c = base;
-            // sun / moon disc with soft glow
-            let dx = x as f32 - sun_cx;
-            let dy = y as f32 - sun_cy;
-            let d = (dx * dx + dy * dy).sqrt();
-            if d < sun_r {
-                c = lerp_color(sun, c, (d / sun_r) * 0.25);
-            } else if d < sun_r * 2.2 {
-                let g = 1.0 - (d - sun_r) / (sun_r * 1.2);
-                c = lerp_color(c, sun, g * 0.25);
-            }
-            // hills: three sine layers
-            for (i, hc) in hills.iter().enumerate() {
-                let fi = i as f32;
-                let horizon = hf * (0.62 + 0.11 * fi)
-                    + (x as f32 * (0.006 + 0.002 * fi) + fi * 2.1).sin() * hf * 0.035;
-                if y as f32 > horizon {
-                    c = *hc;
-                }
-            }
-            img[(x, y)] = c;
-        }
-    }
-    (img, title.to_string(), sub.to_string(), "Wonderful Indonesia Wallpaper".to_string())
-}
-
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
 /// App icon, from the bundled logo picture.
@@ -448,9 +330,9 @@ fn feeds_dir() -> Option<PathBuf> {
         .map(|d| d.join("feeds"))
 }
 
-/// Installed feed files (`feeds\*.json`) as library entries, the bundled
-/// Yogya gallery first. The files only carry the list of picture URLs: the
-/// pictures themselves are downloaded when a gallery is selected.
+/// Installed feed files (`feeds\*.json`) plus the galleries embedded at
+/// build time, as library entries. The files only carry the list of picture
+/// URLs: the pictures themselves are downloaded when a gallery is selected.
 fn installed_feeds() -> Vec<FeedSource> {
     let mut out = Vec::new();
     if let Some(dir) = feeds_dir() {
@@ -477,15 +359,20 @@ fn installed_feeds() -> Vec<FeedSource> {
             });
         }
     }
-    // The bundled sample gallery is always available, even without the
-    // folder. The "01 ..." file prefix orders the list on purpose, so it is
-    // kept as sorted instead of forcing the sample first.
-    if !out.iter().any(|f| f.url == YOGYA_SOURCE) {
-        out.push(FeedSource {
-            name: SAMPLE_FEED_NAME.to_string(),
-            url: YOGYA_SOURCE.to_string(),
-        });
+    // Every bundled gallery is always available, even without the folder,
+    // so the app still has pictures when run straight from target\debug.
+    for (name, _bytes) in PAYLOAD_FEEDS.iter().copied() {
+        let url = format!("{SAMPLE_PREFIX}{name}");
+        if !out.iter().any(|f| f.url == url) {
+            out.push(FeedSource {
+                name: feed_display_name(name),
+                url,
+            });
+        }
     }
+    // The "01 ..." file prefix orders the list on purpose: the first entry
+    // is the default gallery, so keep the whole list sorted by address.
+    out.sort_by(|a, b| a.url.cmp(&b.url));
     out
 }
 
@@ -504,7 +391,7 @@ fn strip_order_prefix(s: &str) -> &str {
     }
 }
 
-/// "yogya.json" -> "Galeri Yogya", "raja-ampat.json" -> "Raja Ampat".
+/// "yogya.json" -> "Yogyakarta", "raja-ampat.json" -> "Raja Ampat".
 fn feed_display_name(file: &str) -> String {
     let stem = if file.to_ascii_lowercase().ends_with(".json") {
         &file[..file.len() - 5]
@@ -528,7 +415,7 @@ fn feed_display_name(file: &str) -> String {
 }
 
 /// Parse an installed feed file: `feeds\<name>`, the old `<name>` next to the
-/// exe, or (for yogya.json) the copy embedded at build time. Editable without
+/// exe, or any bundled gallery embedded at build time. Editable without
 /// rebuilding when the file exists.
 fn load_sample_feed(name: &str) -> Result<Vec<FeedEntry>, String> {
     let exe_dir = std::env::current_exe()
@@ -541,6 +428,12 @@ fn load_sample_feed(name: &str) -> Result<Vec<FeedEntry>, String> {
             exe_dir
                 .as_ref()
                 .and_then(|d| std::fs::read_to_string(d.join(name)).ok())
+        })
+        .or_else(|| {
+            PAYLOAD_FEEDS
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, bytes)| String::from_utf8_lossy(bytes).to_string())
         })
         .or_else(|| {
             if name.eq_ignore_ascii_case("yogya.json") {
@@ -2411,7 +2304,7 @@ const INTERVALS: &[(u64, &str)] = &[
 struct DailyDesktop {
     wallpapers: Vec<Wallpaper>,
     /// Source the current `wallpapers` list belongs to: the feed's URL, or
-    /// empty for the built-in scenes. Used to avoid mixing lists.
+    /// empty when no gallery is active. Used to avoid mixing lists.
     list_source: String,
     selected: usize,
     auto_change: bool,
@@ -2461,6 +2354,8 @@ struct DailyDesktop {
     screenshot_requested: bool,
     /// While screenshot mode settles at its fixed size.
     screenshot_hold: bool,
+    /// Stop waiting for the gallery to load after this instant.
+    screenshot_deadline: Option<Instant>,
     /// Favourites (image URLs) and images deleted from the list.
     favorites: Vec<String>,
     hidden: Vec<String>,
@@ -2516,22 +2411,10 @@ impl DailyDesktop {
             start_hidden && screenshot_path.is_none(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        let mut wallpapers = Vec::new();
-        for v in 0..6 {
-            let (image, title, _subtitle, copyright) = builtin_wallpaper(v, 1280, 720);
-            wallpapers.push(Wallpaper {
-                title: title.clone(),
-                copyright,
-                image,
-                url: Some(format!("builtin://{title}")),
-                original_bytes: None,
-                texture: None,
-                from_feed: false,
-            });
-        }
+        let wallpapers = Vec::new();
         // If the last active feed was the local picture collection, load it
-        // right away so the app opens on the user's pictures instead of the
-        // built-in placeholders. Decoding happens on a worker thread.
+        // right away so the app opens on the user's pictures instead of an
+        // empty window. Decoding happens on a worker thread.
         let saved = load_settings();
         let mut deferred = None;
         if let Some(af) = saved.as_ref().and_then(|s| s.active_feed.clone()) {
@@ -2546,19 +2429,18 @@ impl DailyDesktop {
             .unwrap_or(8);
         let selected = saved
             .as_ref()
-            .map(|s| s.selected.min(wallpapers.len() - 1))
+            .map(|s| s.selected.min(wallpapers.len().saturating_sub(1)))
             .unwrap_or(0);
 
         // The source library: saved feeds, plus migrating an old single-URL
-        // setting. Starts empty (built-in scenes only) on a fresh install.
+        // setting. Starts empty on a fresh install.
         let mut feed_library = saved
             .as_ref()
             .map(|s| s.feed_library.clone())
             .unwrap_or_default();
         // Remove the old placeholder entry that pointed at "your-server".
         feed_library.retain(|f| !f.url.contains("your-server"));
-        // Installed galleries (`feeds\` next to the exe) are always listed,
-        // the bundled Yogya sample first.
+        // Installed and bundled galleries are always listed.
         for feed in installed_feeds().into_iter().rev() {
             feed_library.retain(|f| f.url != feed.url);
             feed_library.insert(0, feed);
@@ -2577,18 +2459,25 @@ impl DailyDesktop {
             .as_ref()
             .map(|s| s.gallery_chosen)
             .unwrap_or(false);
-        let active_feed = if gallery_chosen {
-            saved
-                .as_ref()
-                .and_then(|s| s.active_feed.clone())
-                .and_then(|u| feed_library.iter().position(|f| f.url == u))
-        } else if feed_library.is_empty() {
+        let saved_active = saved
+            .as_ref()
+            .and_then(|s| s.active_feed.clone())
+            .and_then(|u| feed_library.iter().position(|f| f.url == u));
+        let active_feed = if feed_library.is_empty() {
             None
+        } else if gallery_chosen {
+            // Restore the chosen gallery; if it is gone, fall back to the
+            // first one (the default gallery).
+            saved_active.or(Some(0))
         } else {
-            // Nothing chosen yet: open on the first installed gallery
-            // instead of the built-in scenes.
+            // Nothing chosen yet: open on the first gallery, which is the
+            // default one.
             Some(0)
         };
+
+        let screenshot_deadline = screenshot_path
+            .as_ref()
+            .map(|_| Instant::now() + Duration::from_secs(30));
 
         let mut app = Self {
             wallpapers,
@@ -2608,8 +2497,7 @@ impl DailyDesktop {
             last_feed_check: None,
             net_rx: None,
             fetch_cancel: None,
-            log: vec!["Using built-in images. Use “🔗 Add a feed” to load your own gallery."
-                .to_string()],
+            log: Vec::new(),
             applied_title: saved.as_ref().and_then(|s| s.applied_title.clone()),
             applied_url: saved.as_ref().and_then(|s| s.applied_url.clone()),
             last_applied_unix: saved.as_ref().map(|s| s.last_applied_unix).unwrap_or(0),
@@ -2631,6 +2519,7 @@ impl DailyDesktop {
             frames_drawn: 0,
             screenshot_requested: false,
             screenshot_hold: false,
+            screenshot_deadline,
             favorites: saved.as_ref().map(|s| s.favorites.clone()).unwrap_or_default(),
             hidden: saved.as_ref().map(|s| s.hidden.clone()).unwrap_or_default(),
             slideshow_on: saved.as_ref().map(|s| s.slideshow_on).unwrap_or(false),
@@ -2665,13 +2554,13 @@ impl DailyDesktop {
         // Defer the (potentially slow) cache load + feed re-check until the
         // window has been shown: doing it here blocks the first frame for many
         // seconds with a large cache, so the window appears never to open.
-        app.deferred_feed = if app.screenshot_path.is_none() {
-            app.active_feed
-                .map(|i| app.feed_library[i].url.clone())
-                .or(deferred)
-        } else {
-            None
-        };
+        // The gallery is the only content now (there are no built-in
+        // scenes), so screenshot mode loads it too and the shot shows the
+        // real interface instead of an empty shell.
+        app.deferred_feed = app
+            .active_feed
+            .map(|i| app.feed_library[i].url.clone())
+            .or(deferred);
         // Decide the window size to restore (applied after the first shown
         // frame — issuing it earlier leaves the window hidden on this machine).
         if app.screenshot_path.is_none() {
@@ -2893,11 +2782,11 @@ impl DailyDesktop {
                 .unwrap_or(false)
     }
 
-    /// Toggle the favourite mark on one image. Built-in scenes have no address,
-    /// so they can't be favourited.
+    /// Toggle the favourite mark on one image. Images without an address
+    /// can't be favourited.
     fn toggle_favorite(&mut self, idx: usize) {
         let Some(url) = self.wallpapers.get(idx).and_then(|w| w.url.clone()) else {
-            self.say("Built-in scenes can't be added to favourites.");
+            self.say("This image has no address to save.");
             return;
         };
         if let Some(pos) = self.favorites.iter().position(|f| *f == url) {
@@ -3054,25 +2943,25 @@ impl DailyDesktop {
         }
     }
 
-    /// Regenerate the built-in scenes and show them.
-    fn show_builtin(&mut self, _ctx: &egui::Context) {
-        // Drop any feed fetch still in progress so its images can't mix in.
+    /// Show one gallery from the library, or an empty list when `None`.
+    fn open_gallery(&mut self, idx: Option<usize>) {
+        // Drop any fetch still in progress so its images can't mix in.
         self.cancel_fetch();
+        self.active_feed = idx;
         self.clear_wallpapers();
-        for v in 0..6 {
-            let (image, title, _subtitle, copyright) = builtin_wallpaper(v, 1280, 720);
-            self.wallpapers.push(Wallpaper {
-                title: title.clone(),
-                copyright,
-                image,
-                url: Some(format!("builtin://{title}")),
-                original_bytes: None,
-                texture: None,
-                from_feed: false,
-            });
-        }
-        self.list_source = String::new();
         self.selected = 0;
+        let url = idx.map(|i| self.feed_library[i].url.clone());
+        match url {
+            Some(url) => {
+                self.list_source = url.clone();
+                self.persist(self.cur_window_size);
+                self.start_fetch_with_cache(url);
+            }
+            None => {
+                self.list_source = String::new();
+                self.persist(self.cur_window_size);
+            }
+        }
     }
 
     fn apply_selected(&mut self) {
@@ -3556,7 +3445,7 @@ impl DailyDesktop {
                     self.feed_library[i].name.clone()
                 }
             })
-            .unwrap_or_else(|| "Built-in scenes".to_string())
+            .unwrap_or_else(|| "No gallery".to_string())
     }
 
     /// Large preview card: the picture with overlay arrows, the
@@ -3740,7 +3629,7 @@ impl DailyDesktop {
                 self.toggle_favorite(self.selected);
             }
             if sel_url.is_none() {
-                let _ = star.on_disabled_hover_text("Built-in scenes have no address to save.");
+                let _ = star.on_disabled_hover_text("This image has no address to save.");
             }
             let del = ui
                 .add_enabled_ui(has_images, |ui| square_button(ui, Icon::Trash, true))
@@ -3767,7 +3656,7 @@ impl DailyDesktop {
     }
 
     /// "Gallery" row: source dropdown, Add menu and the "…" menu.
-    fn gallery_header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn gallery_header(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         let p = palette(ui);
         ui.horizontal(|ui| {
             ui.label(
@@ -3785,12 +3674,6 @@ impl DailyDesktop {
                 &current_name,
                 |ui| {
                     let mut chosen = None;
-                    if ui
-                        .selectable_label(self.active_feed.is_none(), "Built-in scenes")
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
                     for i in 0..self.feed_library.len() {
                         let name = self.feed_library[i].name.clone();
                         let label = if self.feed_library[i].url == LOCAL_SOURCE {
@@ -3802,38 +3685,20 @@ impl DailyDesktop {
                             .selectable_label(self.active_feed == Some(i), label)
                             .clicked()
                         {
-                            chosen = Some(Some(i));
+                            chosen = Some(i);
                         }
                     }
                     chosen
                 },
             );
-            // `dropdown` wraps the popup result, which itself wraps the choice:
-            // Some(None) = built-in scenes, Some(Some(i)) = a feed.
-            if let Some(Some(choice)) = chosen {
+            if let Some(Some(i)) = chosen {
                 // The person picked a gallery: stop defaulting to the first one.
                 self.gallery_chosen = true;
-                match choice {
-                    None => {
-                        self.active_feed = None;
-                        self.show_builtin(ctx);
-                        self.persist(self.cur_window_size);
-                        self.say("Back to the built-in scenes.");
-                    }
-                    Some(i) => {
-                        self.active_feed = Some(i);
-                        let url = self.feed_library[i].url.clone();
-                        // Swap to this source right away (the loading
-                        // placeholder keeps the layout steady). Its saved
-                        // images are decoded on a worker thread and appear
-                        // as they are ready, followed by the fresh feed.
-                        self.clear_wallpapers();
-                        self.list_source = url.clone();
-                        self.selected = 0;
-                        self.persist(self.cur_window_size);
-                        self.start_fetch_with_cache(url);
-                    }
-                }
+                // Swap to this source right away (the loading placeholder keeps
+                // the layout steady). Its saved images are decoded on a worker
+                // thread and appear as they are ready, followed by the fresh
+                // feed.
+                self.open_gallery(Some(i));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dots = dots_button(ui);
@@ -3863,22 +3728,16 @@ impl DailyDesktop {
                                 } else {
                                     remove_feed_cache(&gone.url);
                                 }
-                                self.active_feed = None;
-                                self.show_builtin(ctx);
-                                self.persist(self.cur_window_size);
+                                // Fall back to the first gallery left (the
+                                // default one), or to an empty list.
+                                let next =
+                                    if self.feed_library.is_empty() { None } else { Some(0) };
+                                self.open_gallery(next);
                                 self.say(format!(
                                     "Removed “{}” from the library.",
                                     gone.name
                                 ));
                             }
-                        }
-                        if ui
-                            .add(egui::Button::new("Use built-in scenes").frame(false))
-                            .clicked()
-                        {
-                            self.active_feed = None;
-                            self.show_builtin(ctx);
-                            self.persist(self.cur_window_size);
                         }
                     },
                 );
@@ -4892,6 +4751,17 @@ impl DailyDesktop {
                 return;
             }
         }
+        // Wait for the gallery to finish loading: downloads take longer than
+        // the frame budget. Never hang on a broken feed: stop waiting at the
+        // deadline and take the shot with whatever arrived.
+        if self.fetching
+            && self
+                .screenshot_deadline
+                .map(|d| Instant::now() < d)
+                .unwrap_or(false)
+        {
+            return;
+        }
         if self.frames_drawn >= 120 && !self.screenshot_requested {
             self.screenshot_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
@@ -4993,7 +4863,7 @@ impl eframe::App for DailyDesktop {
         }
 
         // Load the saved feed before `startup_refresh` runs so overdue startup
-        // refreshes apply the configured feed instead of built-ins. Both the
+        // refreshes apply the configured feed. Both the
         // saved cache and the fresh download are read on a worker thread, so
         // the window appears instantly and fills in as pictures arrive.
         if let Some(url) = self.deferred_feed.take() {
