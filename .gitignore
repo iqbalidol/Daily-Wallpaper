@@ -1,0 +1,30 @@
+# Rust build output
+/app/target/
+/app/target_real/
+
+# Generated packages, installer and screenshots
+/Gallery/packs/
+/Gallery/bahan/
+/app/dist/
+/app/shots/
+
+# One-off capture / log files from development
+/app/*.png
+/app/diag-out.txt
+/app/error_log.txt
+
+# Guideline lokal
+/guideline/
+
+# No need
+/build-activity.log
+/craft.json
+/feed.json
+/questions.json
+/transcript.json
+/usage.json
+/pinned/
+/investigation.cany/
+/checks/
+/capture/
+/attachments/

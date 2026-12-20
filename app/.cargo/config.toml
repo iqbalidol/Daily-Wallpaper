@@ -1,0 +1,5 @@
+# The project lives under OneDrive; some build scripts fail when their
+# temporary files land on a synced folder, so keep temp on a local drive.
+[env]
+TMP = "C:\\Users\\i\\AppData\\Local\\Temp"
+TEMP = "C:\\Users\\i\\AppData\\Local\\Temp"
