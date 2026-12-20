@@ -34,6 +34,12 @@ lto = true
 codegen-units = 1
 panic = "abort"
 
+# Debug builds stay debuggable for this crate, but dependencies (image
+# decoding in particular) are optimised: unoptimised decoding is many
+# times slower.
+[profile.dev.package."*"]
+opt-level = 2
+
 [[bin]]
 name = "daily_desktop"
 path = "src/main.rs"

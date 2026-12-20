@@ -184,6 +184,9 @@ struct Wallpaper {
     title: String,
     copyright: String,
     image: ColorImage,
+    /// Small copy for the gallery grid: the full-size texture is only
+    /// uploaded when the picture is previewed or applied.
+    thumb_image: ColorImage,
     /// Address this image came from (None for images without one). Used as
     /// the stable key for favourites and for hiding deleted images.
     url: Option<String>,
@@ -191,6 +194,7 @@ struct Wallpaper {
     /// to keep as-is — applying these preserves its exact colour.
     original_bytes: Option<Vec<u8>>,
     texture: Option<TextureHandle>,
+    thumb_texture: Option<TextureHandle>,
     #[allow(dead_code)]
     from_feed: bool,
 }
@@ -205,6 +209,8 @@ struct FetchedImage {
     orig_w: u32,
     orig_h: u32,
     shown: Arc<image::RgbaImage>,
+    /// Small copy for the gallery grid, made while the picture is decoded.
+    thumb: Arc<image::RgbaImage>,
     /// The downloaded file exactly as received; this is what the disk cache
     /// stores (writing it is instant, no slow re-encoding needed).
     source_bytes: Arc<Vec<u8>>,
@@ -229,13 +235,17 @@ impl FetchedImage {
     fn into_wallpaper(self) -> Wallpaper {
         let (w, h) = (self.shown.width() as usize, self.shown.height() as usize);
         let color = ColorImage::from_rgba_unmultiplied([w, h], self.shown.as_raw());
+        let (tw, th) = (self.thumb.width() as usize, self.thumb.height() as usize);
+        let thumb = ColorImage::from_rgba_unmultiplied([tw, th], self.thumb.as_raw());
         Wallpaper {
             title: self.title,
             copyright: self.copyright,
             image: color,
+            thumb_image: thumb,
             url: Some(self.url),
             original_bytes: self.original_bytes.as_deref().cloned(),
             texture: None,
+            thumb_texture: None,
             from_feed: true,
         }
     }
@@ -251,6 +261,19 @@ impl Wallpaper {
             ));
         }
         self.texture.as_ref().unwrap().clone()
+    }
+
+    /// Small texture for the gallery grid (the full one is uploaded only
+    /// when the picture is previewed or applied).
+    fn thumb_texture(&mut self, ctx: &egui::Context, idx: usize) -> TextureHandle {
+        if self.thumb_texture.is_none() {
+            self.thumb_texture = Some(ctx.load_texture(
+                format!("thumb_{idx}"),
+                self.thumb_image.clone(),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        self.thumb_texture.as_ref().unwrap().clone()
     }
 }
 
@@ -349,6 +372,10 @@ fn parse_feed_entries(body: &serde_json::Value) -> Result<Vec<FeedEntry>, String
 }
 
 /// Decode already-read image bytes (feed download or a local file).
+/// Longest side of the gallery thumbnails. Small textures upload fast and
+/// keep VRAM low; the full picture is uploaded only for the preview.
+const THUMB_MAX: u32 = 480;
+
 fn decode_image(
     url: String,
     title: String,
@@ -371,6 +398,7 @@ fn decode_image(
     } else {
         dyn_img.to_rgba8()
     };
+    let thumb = image::imageops::thumbnail(&shown, THUMB_MAX, THUMB_MAX);
     let source_bytes = Arc::new(bytes);
     let original_bytes = if needs_shrink {
         None
@@ -384,6 +412,7 @@ fn decode_image(
         orig_w,
         orig_h,
         shown: Arc::new(shown),
+        thumb: Arc::new(thumb),
         source_bytes,
         original_bytes,
     })
@@ -4115,33 +4144,34 @@ impl DailyDesktop {
             // row peeks out.
             scroll = scroll.max_height(row_stride * 3.0 - gap + pad * 2.0);
         }
-        scroll
-            .show(ui, |ui| {
-                egui::Frame::none()
-                    .inner_margin(egui::Margin::symmetric(pad, pad))
-                    .show(ui, |ui| {
+        if self.wallpapers.is_empty() {
+            let msg = if self.fetching {
+                "Pictures will appear here one by one as they arrive…"
+            } else if self.favourites_view {
+                "No saved favourite pictures are available yet."
+            } else {
+                "No pictures to show."
+            };
+            ui.label(
+                egui::RichText::new(msg)
+                    .font(regular(12.0))
+                    .color(p.secondary),
+            );
+            return;
+        }
+        // Only the rows on screen are laid out, so only their thumbnails are
+        // turned into textures.
+        let rows = (self.wallpapers.len() + cols - 1) / cols;
+        scroll.show_rows(ui, row_stride, rows, |ui, row_range| {
+            ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                let visible: Vec<usize> = (0..self.wallpapers.len()).collect();
-                if visible.is_empty() {
-                    let msg = if self.fetching {
-                        "Pictures will appear here one by one as they arrive…"
-                    } else if self.favourites_view {
-                        "No saved favourite pictures are available yet."
-                    } else {
-                        "No pictures to show."
-                    };
-                    ui.label(
-                        egui::RichText::new(msg)
-                            .font(regular(12.0))
-                            .color(p.secondary),
-                    );
-                }
-                for row_start in (0..visible.len()).step_by(cols) {
-                    let row_end = (row_start + cols).min(visible.len());
+                for row in row_range {
+                    let row_start = row * cols;
+                    let row_end = (row_start + cols).min(self.wallpapers.len());
                     ui.horizontal(|ui| {
-                        for pos in row_start..row_end {
-                            let idx = visible[pos];
-                            let tex = self.wallpapers[idx].texture(ctx, idx);
+                        ui.add_space(pad);
+                        for idx in row_start..row_end {
+                            let tex = self.wallpapers[idx].thumb_texture(ctx, idx);
                             let tex_size = tex.size_vec2();
                             let title = self.wallpapers[idx].title.clone();
                             let is_fav = self.wallpapers[idx]
@@ -4255,8 +4285,8 @@ impl DailyDesktop {
                         }
                     });
                 }
-                    });
             });
+        });
     }
 
     /// Two-panel layout for wide windows (≥ 880 px): the gallery (toolbar +
