@@ -285,6 +285,9 @@ enum NetMsg {
         index: usize,
         total: usize,
     },
+    /// The picture addresses the feed currently lists, sent before the
+    /// pictures so the app can drop saved ones that disappeared.
+    FeedEntries(Vec<String>),
     FeedFinished,
     Error(String),
 }
@@ -559,12 +562,6 @@ const FETCH_PAUSE_MS: u64 = 150;
 /// one at a time (lazy loading), followed by `FeedFinished`.
 fn fetch_feed(url: String, show_cached: bool, cancel: Arc<AtomicBool>, tx: Sender<NetMsg>) {
     std::thread::spawn(move || {
-        if show_cached && !stream_cached_wallpapers(&url, &cancel, &tx) {
-            return;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
         let entries = (|| -> Result<Vec<FeedEntry>, String> {
             if let Some(name) = url.strip_prefix(SAMPLE_PREFIX) {
                 return load_sample_feed(name);
@@ -588,10 +585,41 @@ fn fetch_feed(url: String, show_cached: bool, cancel: Arc<AtomicBool>, tx: Sende
             }
         };
 
+        // Tell the app what the feed lists right now: saved pictures that
+        // disappeared from it are dropped, and the cache is pruned to match.
+        let feed_urls: Vec<String> = entries.iter().map(|e| e.url.clone()).collect();
+        if tx.send(NetMsg::FeedEntries(feed_urls.clone())).is_err() {
+            return;
+        }
+
+        // Show the saved copies of pictures that are still listed instead of
+        // downloading them again; only the missing ones are fetched.
+        let cached: Vec<CacheIndexEntry> = if show_cached {
+            load_cache_index(&url)
+                .into_iter()
+                .filter(|e| feed_urls.iter().any(|u| u == &e.url))
+                .filter(|e| cache_dir().join(&e.file).is_file())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cached_urls: std::collections::HashSet<String> =
+            cached.iter().map(|e| e.url.clone()).collect();
+        if show_cached && !stream_cached_wallpapers(cached, &cancel, &tx) {
+            return;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+
         let total = entries.len();
         for (idx, entry) in entries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return;
+            }
+            if cached_urls.contains(&entry.url) {
+                // Already shown from the cache: nothing to download.
+                continue;
             }
             let done = idx + 1;
             match download_image(entry) {
@@ -818,8 +846,17 @@ fn load_cache_index(feed_url: &str) -> Vec<CacheIndexEntry> {
 /// re-encoding — that was slow enough to freeze the window) plus an
 /// index_<hash>.json. Only image files not referenced by any feed index are
 /// removed, so caching one source never wipes another source's cache.
-fn write_cache(feed_url: &str, items: &[CachedItem]) {
+fn write_cache(feed_url: &str, items: &[CachedItem], feed_urls: &[String]) {
     let mut index = CacheIndex::default();
+    // Keep the saved copies of pictures that are still listed and were not
+    // downloaded again this time.
+    for entry in load_cache_index(feed_url) {
+        let still_listed = feed_urls.iter().any(|u| u == &entry.url);
+        let redownloaded = items.iter().any(|c| c.url == entry.url);
+        if still_listed && !redownloaded && cache_dir().join(&entry.file).is_file() {
+            index.entries.push(entry);
+        }
+    }
     for item in items {
         let key = cache_key(&item.url);
         let file = format!("orig_{key}.{}", extension_of(&item.source_bytes));
@@ -904,14 +941,10 @@ fn cleanup_orphan_cache_files() {
 /// made the window stutter. Returns false if the job was cancelled or the
 /// app stopped listening.
 fn stream_cached_wallpapers(
-    feed_url: &str,
+    entries: Vec<CacheIndexEntry>,
     cancel: &AtomicBool,
     tx: &Sender<NetMsg>,
 ) -> bool {
-    let entries: Vec<CacheIndexEntry> = load_cache_index(feed_url)
-        .into_iter()
-        .filter(|e| cache_dir().join(&e.file).is_file())
-        .collect();
     let total = entries.len();
     for (index, e) in entries.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -2507,6 +2540,8 @@ struct DailyDesktop {
     /// waiting to be saved to the disk cache when the fetch ends.
     pending_feed: Vec<CachedItem>,
     pending_feed_url: String,
+    /// Picture addresses the feed being fetched currently lists.
+    pending_feed_urls: Vec<String>,
     last_feed_check: Option<Instant>,
     net_rx: Option<Receiver<NetMsg>>,
     /// Set to stop the worker thread of the fetch currently running (when
@@ -2666,7 +2701,7 @@ impl DailyDesktop {
 
         let screenshot_deadline = screenshot_path
             .as_ref()
-            .map(|_| Instant::now() + Duration::from_secs(30));
+            .map(|_| Instant::now() + Duration::from_secs(120));
 
         // Look for a newer GitHub release in the background. Skipped in
         // screenshot mode so the shot stays deterministic.
@@ -2693,6 +2728,7 @@ impl DailyDesktop {
             preserve_selected_title: None,
             pending_feed: Vec::new(),
             pending_feed_url: String::new(),
+            pending_feed_urls: Vec::new(),
             last_feed_check: None,
             net_rx: None,
             fetch_cancel: None,
@@ -3325,6 +3361,7 @@ impl DailyDesktop {
         self.cached_list_started = false;
         self.last_feed_check = Some(Instant::now());
         self.pending_feed.clear();
+        self.pending_feed_urls.clear();
         self.pending_feed_url = url.clone();
         if let Some(file) = url.strip_prefix(SAMPLE_PREFIX) {
             let label = self
@@ -3351,6 +3388,7 @@ impl DailyDesktop {
         self.cached_list_started = false;
         self.preserve_selected_title = None;
         self.pending_feed.clear();
+        self.pending_feed_urls.clear();
     }
 
     /// Load the pictures added from this PC, off the UI thread.
@@ -3375,6 +3413,7 @@ impl DailyDesktop {
         self.cached_list_started = false;
         self.last_feed_check = Some(Instant::now());
         self.pending_feed.clear();
+        self.pending_feed_urls.clear();
         self.pending_feed_url = LOCAL_SOURCE.to_string();
         self.say(format!(
             "Loading {} picture(s) from this PC…",
@@ -3400,6 +3439,7 @@ impl DailyDesktop {
         self.replacing_list_for_fetch = true;
         self.cached_list_started = false;
         self.pending_feed.clear();
+        self.pending_feed_urls.clear();
         self.pending_feed_url = FAV_SOURCE.to_string();
         self.say(format!(
             "Loading favourites ({} marked)…",
@@ -3522,38 +3562,42 @@ impl DailyDesktop {
                     one_per_frame = self.window_visible;
                     ctx.request_repaint();
                 }
+                Ok(NetMsg::FeedEntries(urls)) => {
+                    self.pending_feed_urls = urls;
+                }
                 Ok(NetMsg::FeedFinished) => {
                     let count = self.pending_feed.len();
+                    let url = self.pending_feed_url.clone();
+                    let feed_urls = std::mem::take(&mut self.pending_feed_urls);
+                    // Saved pictures that are no longer in the feed are
+                    // dropped now that the fresh list is complete.
+                    if self.cached_list_started && url != LOCAL_SOURCE && !feed_urls.is_empty() {
+                        self.wallpapers.retain(|w| match w.url.as_deref() {
+                            Some(u) => feed_urls.iter().any(|f| f == u),
+                            None => false,
+                        });
+                        if self.wallpapers.is_empty() {
+                            self.selected = 0;
+                        } else {
+                            self.selected = self.selected.min(self.wallpapers.len() - 1);
+                        }
+                    }
+                    // Save to the cache for instant startup next time: the
+                    // freshly downloaded files plus the saved copies still
+                    // listed. Local pictures already live on disk.
+                    if url != LOCAL_SOURCE && !feed_urls.is_empty() {
+                        write_cache(&url, &self.pending_feed, &feed_urls);
+                    }
+                    self.pending_feed.clear();
                     if count > 0 {
-                        // Save to the cache for instant startup next time.
-                        // Local pictures already live on disk, so skip that.
-                        // Writing the original downloaded files is fast (no
-                        // re-encoding), so it no longer freezes the window.
-                        let url = self.pending_feed_url.clone();
-                        // Saved pictures that are no longer in the feed are
-                        // dropped now that the fresh list is complete.
-                        if self.cached_list_started && url != LOCAL_SOURCE {
-                            let urls: std::collections::HashSet<&str> =
-                                self.pending_feed.iter().map(|c| c.url.as_str()).collect();
-                            self.wallpapers.retain(|w| match w.url.as_deref() {
-                                Some(u) => urls.contains(u),
-                                None => false,
-                            });
-                            if self.wallpapers.is_empty() {
-                                self.selected = 0;
-                            } else {
-                                self.selected = self.selected.min(self.wallpapers.len() - 1);
-                            }
-                        }
-                        if url != LOCAL_SOURCE {
-                            write_cache(&url, &self.pending_feed);
-                        }
-                        self.pending_feed.clear();
                         self.say(format!("Got {count} image(s) from your source."));
                     } else if self.pending_feed_url == FAV_SOURCE {
                         if !self.cached_list_started {
                             self.say("No saved favourite pictures are available yet.");
                         }
+                    } else if self.cached_list_started {
+                        let n = self.wallpapers.len();
+                        self.say(format!("Gallery is up to date ({n} picture(s))."));
                     } else {
                         self.say("The source answered but no images loaded — keeping current ones.");
                     }
