@@ -34,6 +34,100 @@ const MAX_LOCAL_IMAGES: usize = 20;
 const MAX_LOCAL_PER_PICK: usize = 10;
 const MAX_LOCAL_FILE_BYTES: u64 = 30 * 1024 * 1024;
 
+// ---------------------------------------------------------------------------
+// Update check
+// ---------------------------------------------------------------------------
+
+/// Newest published release, as reported by the GitHub API.
+const RELEASES_API: &str =
+    "https://api.github.com/repos/iqbalidol/Daily-Wallpaper/releases/latest";
+/// Human page opened when the person clicks the update badge.
+const RELEASES_PAGE: &str = "https://github.com/iqbalidol/Daily-Wallpaper/releases/latest";
+
+/// A newer release than the running build.
+struct UpdateInfo {
+    tag: String,
+    url: String,
+}
+
+/// Parse "v1.2.3", "1.2" or "1.2.3-beta.1" into a comparable tuple.
+fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+    let s = s.trim().trim_start_matches(['v', 'V']);
+    let core = s.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Whether `latest` is a later version than `current` (unparseable = no).
+fn version_is_newer(latest: &str, current: &str) -> bool {
+    match (parse_version(latest), parse_version(current)) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => false,
+    }
+}
+
+/// Check the newest GitHub release on a worker thread. Only a release newer
+/// than this build is sent back; errors are ignored (the check is silent).
+fn check_for_update(tx: Sender<Option<UpdateInfo>>) {
+    std::thread::spawn(move || {
+        let info = (|| -> Option<UpdateInfo> {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(Duration::from_secs(8))
+                .build();
+            let body: serde_json::Value = agent
+                .get(RELEASES_API)
+                .set(
+                    "User-Agent",
+                    concat!("WonderfulIndonesiaWallpaper/", env!("CARGO_PKG_VERSION")),
+                )
+                .set("Accept", "application/vnd.github+json")
+                .call()
+                .ok()?
+                .into_json()
+                .ok()?;
+            let tag = body.get("tag_name")?.as_str()?.to_string();
+            if !version_is_newer(&tag, env!("CARGO_PKG_VERSION")) {
+                return None;
+            }
+            let url = body
+                .get("html_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(RELEASES_PAGE)
+                .to_string();
+            Some(UpdateInfo { tag, url })
+        })();
+        let _ = tx.send(info);
+    });
+}
+
+/// Open a URL with the system's default handler.
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = ShellExecuteW(
+                None,
+                windows::core::w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // Optional: --screenshot <file.png> draws ~120 frames, saves the window
     // as a PNG and exits. Used by Craft Anything to check the build.
@@ -2402,6 +2496,10 @@ struct DailyDesktop {
     logo_texture: Option<TextureHandle>,
     /// Whether the window was already clamped/centred on the monitor once.
     screen_positioned: bool,
+    /// Newer release found by the background check (badge in the status bar).
+    update_available: Option<UpdateInfo>,
+    /// Channel of the update check currently running.
+    update_rx: Option<Receiver<Option<UpdateInfo>>>,
 }
 
 impl DailyDesktop {
@@ -2479,6 +2577,16 @@ impl DailyDesktop {
             .as_ref()
             .map(|_| Instant::now() + Duration::from_secs(30));
 
+        // Look for a newer GitHub release in the background. Skipped in
+        // screenshot mode so the shot stays deterministic.
+        let update_rx = if screenshot_path.is_none() {
+            let (tx, rx) = channel();
+            check_for_update(tx);
+            Some(rx)
+        } else {
+            None
+        };
+
         let mut app = Self {
             wallpapers,
             list_source: String::new(),
@@ -2550,6 +2658,8 @@ impl DailyDesktop {
             apply_history: Vec::new(),
             logo_texture: None,
             screen_positioned: false,
+            update_available: None,
+            update_rx,
         };
         // Defer the (potentially slow) cache load + feed re-check until the
         // window has been shown: doing it here blocks the first frame for many
@@ -2634,6 +2744,26 @@ impl DailyDesktop {
         self.log.push(msg.into());
         if self.log.len() > 6 {
             self.log.remove(0);
+        }
+    }
+
+    /// Collect the result of the background update check when it finishes.
+    fn poll_update_check(&mut self) {
+        let received = self.update_rx.as_ref().map(|rx| rx.try_recv());
+        match received {
+            Some(Ok(Some(info))) => {
+                self.update_rx = None;
+                self.say(format!(
+                    "Update available: {} (this build is v{}). Click the badge to open it.",
+                    info.tag,
+                    env!("CARGO_PKG_VERSION")
+                ));
+                self.update_available = Some(info);
+            }
+            Some(Ok(None)) | Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.update_rx = None;
+            }
+            _ => {}
         }
     }
 
@@ -4300,9 +4430,15 @@ impl DailyDesktop {
             |ui| {
                 ui.add_space(18.0);
                 let last = self.log.last().cloned().unwrap_or_default();
-                // Reserve room for Undo / History on the right so a long
-                // status message is truncated instead of running under them.
-                let right_w = 150.0_f32.min(ui.available_width() * 0.5);
+                // Reserve room for Undo / History (and the update badge) on
+                // the right so a long status message is truncated instead of
+                // running under them.
+                let right_w = if self.update_available.is_some() {
+                    260.0_f32
+                } else {
+                    150.0
+                }
+                .min(ui.available_width() * 0.6);
                 ui.allocate_ui_with_layout(
                     egui::vec2(ui.available_width() - right_w, 24.0),
                     egui::Layout::left_to_right(egui::Align::Center),
@@ -4417,6 +4553,39 @@ impl DailyDesktop {
                         );
                         if undo.clicked() {
                             self.undo_apply();
+                        }
+                        // Update badge: "Update v0.2.0", opens the release page.
+                        if let Some(info) = &self.update_available {
+                            let galley = ui.painter().layout_no_wrap(
+                                format!("Update {}", info.tag),
+                                semibold(12.0),
+                                p.accent,
+                            );
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(galley.size().x + 20.0, 22.0),
+                                egui::Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.painter().rect_filled(rect, 11.0, p.hover);
+                            }
+                            ui.painter().galley(
+                                egui::pos2(
+                                    rect.left() + 10.0,
+                                    rect.center().y - galley.size().y / 2.0,
+                                ),
+                                galley,
+                                p.accent,
+                            );
+                            let resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!(
+                                    "A newer version is available (this build is v{}). Click to open the release page.",
+                                    env!("CARGO_PKG_VERSION")
+                                ));
+                            if resp.clicked() {
+                                open_url(&info.url);
+                            }
+                            ui.add_space(12.0);
                         }
                     },
                 );
@@ -4801,6 +4970,7 @@ impl eframe::App for DailyDesktop {
         self.ensure_tray();
         self.poll_tray(ctx);
         self.poll_net(ctx);
+        self.poll_update_check();
 
         // Monitors are listed once, on first use, for per-monitor wallpapers.
         if !self.monitors_loaded {
@@ -5184,5 +5354,18 @@ mod tests {
         assert_eq!(extension_of(&[0xFF, 0xD8, 0xFF, 0xE0]), "jpg");
         assert_eq!(extension_of(b"\x89PNG\r\n\x1a\nxxxx"), "png");
         assert_eq!(extension_of(b"RIFF1234WEBPxxxx"), "webp");
+    }
+
+    #[test]
+    fn compares_versions_like_releases() {
+        assert_eq!(parse_version("v1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_version("0.1.0-beta.2"), Some((0, 1, 0)));
+        assert_eq!(parse_version("not-a-version"), None);
+        assert!(version_is_newer("v0.2.0", "0.1.0"));
+        assert!(version_is_newer("v1.0.0", "0.9.9"));
+        assert!(!version_is_newer("v0.1.0", "0.1.0"));
+        assert!(!version_is_newer("v0.0.9", "0.1.0"));
+        assert!(!version_is_newer("garbage", "0.1.0"));
     }
 }
