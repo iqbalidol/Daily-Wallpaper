@@ -2547,7 +2547,6 @@ struct DailyDesktop {
     slideshow_on: bool,
     slide_secs: u64,
     next_slide: Instant,
-    show_favorites_only: bool,
     /// Add-feed popup state and its form fields.
     show_add_feed: bool,
     new_source_name: String,
@@ -2725,7 +2724,6 @@ impl DailyDesktop {
             slideshow_on: saved.as_ref().map(|s| s.slideshow_on).unwrap_or(false),
             slide_secs,
             next_slide: Instant::now() + Duration::from_secs(slide_secs),
-            show_favorites_only: false,
             show_add_feed: false,
             new_source_name: String::new(),
             new_source_url: String::new(),
@@ -2968,23 +2966,7 @@ impl DailyDesktop {
             self.selected = 0;
             return;
         }
-        // Move through the list. With "Favourites only" on, skip images that
-        // aren't favourites; if there are none, leave the selection alone.
-        let mut idx = self.selected as i64;
-        for _ in 0..n {
-            idx = (idx + dir).rem_euclid(n);
-            let pass = !self.show_favorites_only
-                || self
-                    .wallpapers
-                    .get(idx as usize)
-                    .and_then(|w| w.url.as_deref())
-                    .map(|u| self.is_favorite(u))
-                    .unwrap_or(false);
-            if pass {
-                self.selected = idx as usize;
-                return;
-            }
-        }
+        self.selected = (self.selected as i64 + dir).rem_euclid(n) as usize;
     }
 
     fn is_favorite(&self, url: &str) -> bool {
@@ -2993,16 +2975,6 @@ impl DailyDesktop {
 
     fn is_hidden(&self, url: &str) -> bool {
         self.hidden.iter().any(|h| h == url)
-    }
-
-    /// The image the preview/gallery is showing passes the favourites filter.
-    fn passes_filter(&self, wp: &Wallpaper) -> bool {
-        !self.show_favorites_only
-            || wp
-                .url
-                .as_deref()
-                .map(|u| self.is_favorite(u))
-                .unwrap_or(false)
     }
 
     /// Toggle the favourite mark on one image. Images without an address
@@ -3015,16 +2987,6 @@ impl DailyDesktop {
         if let Some(pos) = self.favorites.iter().position(|f| *f == url) {
             self.favorites.remove(pos);
             self.say("Removed from favourites.");
-            if self.show_favorites_only {
-                if let Some(p) = self.wallpapers.iter().position(|w| {
-                    w.url
-                        .as_deref()
-                        .map(|u| self.is_favorite(u))
-                        .unwrap_or(false)
-                }) {
-                    self.selected = p;
-                }
-            }
         } else {
             self.favorites.push(url);
             self.say("Added to favourites.");
@@ -3143,16 +3105,6 @@ impl DailyDesktop {
         } else if self.selected >= self.wallpapers.len() {
             self.selected = self.wallpapers.len() - 1;
         }
-        if self.show_favorites_only {
-            if let Some(p) = self.wallpapers.iter().position(|w| {
-                w.url
-                    .as_deref()
-                    .map(|u| self.is_favorite(u))
-                    .unwrap_or(false)
-            }) {
-                self.selected = p;
-            }
-        }
         self.persist(self.cur_window_size);
         self.say(format!("Deleted “{title}” from the list."));
     }
@@ -3189,11 +3141,11 @@ impl DailyDesktop {
         }
     }
 
-    /// Show the virtual Favourites gallery: every marked picture that is
-    /// already on this machine (saved cache or local files).
+    /// Show the virtual Favourites view: every marked picture that is
+    /// already on this machine (saved cache or local files). The active
+    /// gallery is kept so switching back to Gallery reloads it.
     fn open_favourites(&mut self) {
         self.favourites_view = true;
-        self.active_feed = None;
         self.clear_wallpapers();
         self.list_source = FAV_SOURCE.to_string();
         self.selected = 0;
@@ -3652,7 +3604,7 @@ impl DailyDesktop {
             // in the tray (at least every hour, up to every 6 hours) so new server
             // wallpapers appear without restarting the app.
             if let Some(idx) = self.active_feed {
-                if !self.fetching {
+                if !self.fetching && !self.favourites_view {
                     let recheck_secs = (self.interval_min.max(60) * 60).min(6 * 3600);
                     let should_recheck = self
                         .last_feed_check
@@ -3948,15 +3900,6 @@ impl DailyDesktop {
                 &current_name,
                 |ui| {
                     let mut chosen = None;
-                    if ui
-                        .selectable_label(
-                            self.favourites_view,
-                            format!("Favourites ({})", self.favorites.len()),
-                        )
-                        .clicked()
-                    {
-                        chosen = Some(None);
-                    }
                     for i in 0..self.feed_library.len() {
                         let name = self.feed_library[i].name.clone();
                         let label = if self.feed_library[i].url == LOCAL_SOURCE {
@@ -3965,31 +3908,23 @@ impl DailyDesktop {
                             name
                         };
                         if ui
-                            .selectable_label(
-                                !self.favourites_view && self.active_feed == Some(i),
-                                label,
-                            )
+                            .selectable_label(self.active_feed == Some(i), label)
                             .clicked()
                         {
-                            chosen = Some(Some(i));
+                            chosen = Some(i);
                         }
                     }
                     chosen
                 },
             );
-            if let Some(Some(choice)) = chosen {
-                match choice {
-                    None => self.open_favourites(),
-                    Some(i) => {
-                        // The person picked a gallery: stop defaulting to the first one.
-                        self.gallery_chosen = true;
-                        // Swap to this source right away (the loading placeholder
-                        // keeps the layout steady). Its saved images are decoded on
-                        // a worker thread and appear as they are ready, followed by
-                        // the fresh feed.
-                        self.open_gallery(Some(i));
-                    }
-                }
+            if let Some(Some(i)) = chosen {
+                // The person picked a gallery: stop defaulting to the first one.
+                self.gallery_chosen = true;
+                // Swap to this source right away (the loading placeholder keeps
+                // the layout steady). Its saved images are decoded on a worker
+                // thread and appear as they are ready, followed by the fresh
+                // feed.
+                self.open_gallery(Some(i));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dots = dots_button(ui);
@@ -4070,31 +4005,29 @@ impl DailyDesktop {
         let p = palette(ui);
         ui.horizontal(|ui| {
             let total = self.wallpapers.len();
-            // Across every gallery, matching what the Favourites gallery shows.
+            // Across every gallery: what the Favourites view gathers.
             let fav_count = self.favorites.len();
             let items = [
-                (format!("All ({total})"), !self.show_favorites_only),
-                (format!("Favourites ({fav_count})"), self.show_favorites_only),
+                (
+                    if self.favourites_view {
+                        "Gallery".to_string()
+                    } else {
+                        format!("Gallery ({total})")
+                    },
+                    !self.favourites_view,
+                ),
+                (format!("Favourites ({fav_count})"), self.favourites_view),
             ];
-            match segmented(ui, egui::Id::new("filter_seg"), &items) {
-                Some(0) => self.show_favorites_only = false,
+            match segmented(ui, egui::Id::new("view_seg"), &items) {
+                Some(0) => {
+                    if self.favourites_view {
+                        let idx = self.active_feed;
+                        self.open_gallery(idx);
+                    }
+                }
                 Some(1) => {
                     if !self.favourites_view {
                         self.open_favourites();
-                    } else {
-                        self.show_favorites_only = true;
-                        if !self.wallpapers.is_empty()
-                            && !self.passes_filter(&self.wallpapers[self.selected])
-                        {
-                            if let Some(pos) = self.wallpapers.iter().position(|w| {
-                                w.url
-                                    .as_deref()
-                                    .map(|u| self.is_favorite(u))
-                                    .unwrap_or(false)
-                            }) {
-                                self.selected = pos;
-                            }
-                        }
                     }
                 }
                 _ => {}
@@ -4144,14 +4077,12 @@ impl DailyDesktop {
                     .inner_margin(egui::Margin::symmetric(pad, pad))
                     .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
-                let visible: Vec<usize> = (0..self.wallpapers.len())
-                    .filter(|&i| self.passes_filter(&self.wallpapers[i]))
-                    .collect();
+                let visible: Vec<usize> = (0..self.wallpapers.len()).collect();
                 if visible.is_empty() {
-                    let msg = if self.show_favorites_only {
-                        "No favourites yet — select a photo and click “☆ Add to favourites”."
-                    } else if self.fetching {
+                    let msg = if self.fetching {
                         "Pictures will appear here one by one as they arrive…"
+                    } else if self.favourites_view {
+                        "No saved favourite pictures are available yet."
                     } else {
                         "No pictures to show."
                     };
