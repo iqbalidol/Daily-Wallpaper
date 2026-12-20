@@ -1,94 +1,95 @@
 # Daily Wallpaper
 
-**Wonderful Indonesia Wallpaper** — aplikasi wallpaper Windows bergaya Bing Wallpaper:
-mengganti wallpaper desktop secara otomatis dari galeri foto Indonesia, lengkap dengan
-tray, jadwal ganti, dan dukungan multi-monitor.
+**Wonderful Indonesia Wallpaper** — a Bing Wallpaper-style Windows app: it rotates
+your desktop wallpaper automatically from Indonesian photo galleries, complete with
+a tray icon, a change schedule, and multi-monitor support.
 
-> Nama repository: **Daily Wallpaper**. Nama aplikasi yang tampil: **Wonderful Indonesia Wallpaper**.
+> Repository name: **Daily Wallpaper**. App display name: **Wonderful Indonesia Wallpaper**.
 
-## Fitur
+## Features
 
-- **Galeri dari feed JSON**: tambahkan sumber gambar lewat URL JSON, atau pakai galeri bawaan.
-- **Ganti wallpaper otomatis** dengan interval (1 menit – sekali sehari), atau tombol
-  **Set as wallpaper** kapan saja.
-- **Multi-monitor**: pilih `All displays` atau monitor tertentu; setiap layar bisa punya
-  wallpaper sendiri (memakai `IDesktopWallpaper` Windows).
-- **Mode Fit**: Fill screen, Fit to screen, Stretch, Center, Tile.
-- **Favorit, hapus, slideshow pratinjau**, dan **Undo / History**.
-- **Tray**: tutup jendela tetap berjalan di tray; menu Show / Change wallpaper now / Quit.
-- **Start with Windows** (mulai tersembunyi di tray saat sign-in).
-- **Satu instance**: membuka aplikasi lagi hanya memunculkan jendela yang sudah berjalan.
-- **Tema terang/gelap**, judul jendela tanpa border dengan sudut membulat.
+- **Galleries from JSON feeds**: add image sources via a JSON URL, or use the bundled galleries.
+- **Automatic wallpaper changes** at an interval (1 minute – once a day), or the
+  **Set as wallpaper** button at any time.
+- **Multi-monitor**: pick `All displays` or a specific monitor; each screen can have
+  its own wallpaper (using Windows `IDesktopWallpaper`).
+- **Fit modes**: Fill screen, Fit to screen, Stretch, Center, Tile.
+- **Favourites, delete, preview slideshow**, and **Undo / History**.
+- **Tray**: closing the window keeps it running in the tray; Show / Change wallpaper now / Quit menu.
+- **Start with Windows** (starts hidden in the tray at sign-in).
+- **Single instance**: opening the app again just brings up the running window.
+- **Light/dark theme**, borderless window title with rounded corners.
 
-## Unduh & Pasang
+## Download & Install
 
-Installer satu file tersedia di halaman **Releases**:
+A one-file installer is available on the **Releases** page:
 
-1. Unduh `WonderfulIndonesiaWallpaper-Setup.exe`.
-2. Jalankan. Aplikasi dipasang ke `%LOCALAPPDATA%\Programs\Wonderful Indonesia Wallpaper`
-   dan shortcut Start Menu dibuat otomatis.
+1. Download `WonderfulIndonesiaWallpaper-Setup.exe`.
+2. Run it. The app installs to `%LOCALAPPDATA%\Programs\Wonderful Indonesia Wallpaper`
+   and a Start Menu shortcut is created automatically.
 
-## Build dari Sumber
+## Build from Source
 
-Persyaratan (Windows):
+Requirements (Windows):
 
-- Rust toolchain (stable) dengan target MSVC
-- Windows SDK (untuk `rc.exe` yang meng-embed ikon `.exe`) dan MSVC Build Tools
+- Rust toolchain (stable) with the MSVC target
+- Windows SDK (for `rc.exe`, which embeds the `.exe` icon) and MSVC Build Tools
 
 ```powershell
 git clone https://github.com/iqbalidol/Daily-Wallpaper.git
 cd Daily-Wallpaper\app
 
-# aplikasi
+# app
 cargo build --release --bin daily_desktop
 
-# installer (setelah build release di atas)
+# installer (after the release build above)
 cargo build --release --bin installer
 Copy-Item target\release\installer.exe dist\WonderfulIndonesiaWallpaper-Setup.exe
 ```
 
-Menjalankan langsung:
+Run directly:
 
 ```powershell
 cargo run --release --bin daily_desktop
 ```
 
-Opsi baris perintah:
+Command-line options:
 
-| Argumen                   | Fungsi                                                                                                       |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `--tray`                  | Mulai tersembunyi di tray (dipakai saat sign-in)                                                             |
-| `--screenshot <file.png>` | Mode uji: render beberapa frame lalu simpan screenshot dan keluar (`DD_SHOT_SIZE=540x980` untuk ukuran lain) |
+| Argument                   | Purpose                                                                                                      |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `--tray`                   | Start hidden in the tray (used at sign-in)                                                                    |
+| `--screenshot <file.png>`  | Test mode: render a few frames, save a screenshot and exit (`DD_SHOT_SIZE=540x980` for a different size)      |
 
-## Struktur Proyek
+## Project Structure
 
 ```
-app\                     crate Rust
-  src\main.rs            aplikasi lengkap (UI, feed, cache, wallpaper, tray)
-  src\bin\installer.rs   pembuat installer satu file
-  src\bin\imgstat.rs     utilitas statistik gambar untuk uji screenshot
-  build.rs               ikon exe + daftar feed yang dibawa installer
+app\                     Rust crate
+  src\main.rs            the whole app (UI, feeds, cache, wallpaper, tray)
+  src\bin\installer.rs   one-file installer builder
+  src\bin\imgstat.rs     image statistics utility for screenshot tests
+  build.rs               exe icon + list of feeds the installer ships
   assets\                logo (png/ico)
-Gallery\                 gambar contoh, feed JSON, bahan mentah
-  Images\                gambar untuk GitHub Pages
-  *.json                 feed yang otomatis dibawa installer
+Gallery\                 sample images, JSON feeds, raw material
+  Images\                images for GitHub Pages
+  *.json                 feeds the installer bundles automatically
 ```
 
-## Galeri dan Feed
+## Galleries and Feeds
 
-- Feed adalah **array JSON** berisi URL gambar atau objek
+- A feed is a **JSON array** of image URLs or objects
   `{ "url": "...", "title": "...", "copyright": "..." }`.
-- File `Gallery\*.json` otomatis ikut dibundel installer ke folder `feeds\` di instalasi,
-  lalu muncul sebagai galeri di aplikasi. Gambar baru diunduh saat galeri dipilih.
+- `Gallery\*.json` files are bundled by the installer into the installation's
+  `feeds\` folder and then appear as galleries in the app. Images are downloaded
+  only when a gallery is selected.
 
-## Penyimpanan Data
+## Data Storage
 
-| Lokasi                                                   | Isi                                                                 |
-| -------------------------------------------------------- | ------------------------------------------------------------------- |
-| `%LOCALAPPDATA%\DailyDesktop\settings.json`              | pengaturan (galeri aktif, interval, fit, tema, favorit, monitor, …) |
-| `%LOCALAPPDATA%\DailyDesktop\cache\`                     | indeks dan gambar yang sudah diunduh                                |
-| `%LOCALAPPDATA%\Programs\Wonderful Indonesia Wallpaper\` | hasil instalasi                                                     |
+| Location                                                   | Contents                                                             |
+| ---------------------------------------------------------- | -------------------------------------------------------------------- |
+| `%LOCALAPPDATA%\DailyDesktop\settings.json`                | settings (active gallery, interval, fit, theme, favourites, monitors, …) |
+| `%LOCALAPPDATA%\DailyDesktop\cache\`                       | index and already-downloaded images                                  |
+| `%LOCALAPPDATA%\Programs\Wonderful Indonesia Wallpaper\`   | installation                                                         |
 
-## Lisensi
+## License
 
-Belum ditentukan.
+Not decided yet.
