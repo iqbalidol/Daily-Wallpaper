@@ -721,17 +721,33 @@ fn fetch_local_images(paths: Vec<String>, cancel: Arc<AtomicBool>, tx: Sender<Ne
     });
 }
 
-/// A favourite picture resolved to something readable on this machine.
+/// A favourite picture resolved to something the app can show.
 enum FavouriteSource {
     /// A picture added from this PC (absolute path).
     Local(String),
     /// An entry of one of the feeds' disk caches.
     Cached(CacheIndexEntry),
+    /// Not saved on this machine yet: downloaded and cached under
+    /// `fav://images` so it is instant next time.
+    Remote(String),
 }
 
-/// Load the favourite pictures that are already on this machine (disk cache
-/// or local files) and stream them to the app. Nothing is downloaded: a
-/// favourite whose picture was never saved is simply skipped.
+/// Title for a favourite that was never saved: the file name of its URL.
+fn favourite_title(url: &str) -> String {
+    let name = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .rsplit('/')
+        .next()
+        .unwrap_or(url);
+    let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+    stem.replace("%20", " ")
+}
+
+/// Load the favourite pictures and stream them to the app: saved ones come
+/// from the disk cache or local files, the rest are downloaded once and
+/// cached under `fav://images`.
 fn fetch_favourite_images(
     favourites: Vec<String>,
     local_images: Vec<String>,
@@ -739,6 +755,7 @@ fn fetch_favourite_images(
     tx: Sender<NetMsg>,
 ) {
     std::thread::spawn(move || {
+        let all_favourites = favourites.clone();
         // Every feed's cache index, keyed by picture URL.
         let mut cached: std::collections::HashMap<String, CacheIndexEntry> =
             std::collections::HashMap::new();
@@ -760,7 +777,7 @@ fn fetch_favourite_images(
             }
         }
 
-        // Resolve in the saved order, skipping pictures not on this machine.
+        // Resolve in the saved order.
         let mut sources: Vec<FavouriteSource> = Vec::new();
         for url in favourites {
             if sources.len() >= MAX_FAVOURITES_SHOWN {
@@ -772,10 +789,14 @@ fn fetch_favourite_images(
                 if cache_dir().join(&entry.file).is_file() {
                     sources.push(FavouriteSource::Cached(entry.clone()));
                 }
+            } else {
+                sources.push(FavouriteSource::Remote(url));
             }
         }
 
         let total = sources.len();
+        let mut saved: Vec<CachedItem> = Vec::new();
+        let mut failures = 0;
         for (index, source) in sources.into_iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -785,6 +806,31 @@ fn fetch_favourite_images(
                 FavouriteSource::Cached(e) => std::fs::read(cache_dir().join(&e.file))
                     .ok()
                     .and_then(|bytes| decode_image(e.url, e.title, e.copyright, bytes).ok()),
+                FavouriteSource::Remote(url) => {
+                    let entry = FeedEntry {
+                        title: favourite_title(&url),
+                        url,
+                        copyright: String::new(),
+                    };
+                    match download_image(&entry) {
+                        Ok(item) => {
+                            failures = 0;
+                            saved.push(CachedItem {
+                                url: item.url.clone(),
+                                title: item.title.clone(),
+                                copyright: item.copyright.clone(),
+                                orig_w: item.orig_w,
+                                orig_h: item.orig_h,
+                                source_bytes: Arc::clone(&item.source_bytes),
+                            });
+                            Some(item)
+                        }
+                        Err(_) => {
+                            failures += 1;
+                            None
+                        }
+                    }
+                }
             };
             if let Some(item) = item {
                 if tx
@@ -798,9 +844,16 @@ fn fetch_favourite_images(
                     return;
                 }
             }
+            // Give up early when the network is clearly unreachable.
+            if failures >= 3 {
+                break;
+            }
             if index + 1 < total {
                 std::thread::sleep(Duration::from_millis(FETCH_PAUSE_MS));
             }
+        }
+        if !cancel.load(Ordering::Relaxed) && !saved.is_empty() {
+            write_cache(FAV_SOURCE, &saved, &all_favourites);
         }
         let _ = tx.send(NetMsg::FeedFinished);
     });
@@ -2180,18 +2233,23 @@ fn focus_outline(ui: &egui::Ui, resp: &egui::Response, rounding: f32, p: Palette
 }
 
 /// Primary action button: accent background, bold label, icon on the left.
+/// A disabled button keeps its label and icon, just dimmed.
 fn primary_button(
     ui: &mut egui::Ui,
     label: &str,
     icon: Icon,
     width: f32,
+    enabled: bool,
 ) -> egui::Response {
     let p = palette(ui);
-    let enabled = ui.is_enabled();
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::click());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 36.0), sense);
     let fill = if !enabled {
-        p.accent.gamma_multiply(0.45)
+        p.accent.gamma_multiply(0.35)
     } else if resp.is_pointer_button_down_on() {
         p.accent.gamma_multiply(0.8)
     } else if resp.hovered() {
@@ -2200,7 +2258,11 @@ fn primary_button(
         p.accent
     };
     ui.painter().rect_filled(rect, 6.0, fill);
-    let text_color = p.on_accent;
+    let text_color = if enabled {
+        p.on_accent
+    } else {
+        p.on_accent.gamma_multiply(0.6)
+    };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), bold(13.0), text_color);
@@ -2224,15 +2286,23 @@ fn primary_button(
         resp.request_focus();
     }
     focus_outline(ui, &resp, 6.0, p);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-/// 36x36 secondary button (white card, 1px border, line icon).
-fn square_button(ui: &mut egui::Ui, icon: Icon, danger: bool) -> egui::Response {
+/// 36x36 secondary button (white card, 1px border, line icon). A disabled
+/// button keeps its icon, just dimmed.
+fn square_button(ui: &mut egui::Ui, icon: Icon, danger: bool, enabled: bool) -> egui::Response {
     let p = palette(ui);
-    let enabled = ui.is_enabled();
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), sense);
     let fill = if resp.hovered() && enabled {
         p.hover
     } else {
@@ -2241,7 +2311,7 @@ fn square_button(ui: &mut egui::Ui, icon: Icon, danger: bool) -> egui::Response 
     ui.painter()
         .rect(rect, 6.0, fill, egui::Stroke::new(1.0_f32, p.border));
     let color = if !enabled {
-        p.secondary.gamma_multiply(0.6)
+        p.secondary.gamma_multiply(0.5)
     } else if danger {
         p.danger
     } else {
@@ -2252,7 +2322,11 @@ fn square_button(ui: &mut egui::Ui, icon: Icon, danger: bool) -> egui::Response 
         resp.request_focus();
     }
     focus_outline(ui, &resp, 6.0, p);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Small "+ Add" button (32 px tall, card background, 1px border).
@@ -3515,18 +3589,12 @@ impl DailyDesktop {
                             }
                             self.wallpapers.push(wallpaper);
                         }
-                        if index + 1 == total {
+                        if index + 1 == total && self.pending_feed_url != FAV_SOURCE {
                             let n = self.wallpapers.len();
                             if n > 0 {
-                                if self.pending_feed_url == FAV_SOURCE {
-                                    self.say(format!(
-                                        "Showing {n} favourite(s) saved on this PC."
-                                    ));
-                                } else {
-                                    self.say(format!(
-                                        "Showing {n} saved image(s) while the source re-checks…"
-                                    ));
-                                }
+                                self.say(format!(
+                                    "Showing {n} saved image(s) while the source re-checks…"
+                                ));
                             }
                         }
                         one_per_frame = self.window_visible;
@@ -3621,8 +3689,19 @@ impl DailyDesktop {
                     if count > 0 {
                         self.say(format!("Got {count} image(s) from your source."));
                     } else if self.pending_feed_url == FAV_SOURCE {
-                        if !self.cached_list_started {
-                            self.say("No saved favourite pictures are available yet.");
+                        let n = self.wallpapers.len();
+                        let total = self.favorites.len();
+                        if n > 0 {
+                            if total > n {
+                                self.say(format!(
+                                    "Showing {n} favourite(s); {} link(s) could not be loaded.",
+                                    total - n
+                                ));
+                            } else {
+                                self.say(format!("Showing {n} favourite(s)."));
+                            }
+                        } else {
+                            self.say("No favourite pictures could be loaded.");
                         }
                     } else if self.cached_list_started {
                         let n = self.wallpapers.len();
@@ -3747,6 +3826,20 @@ impl DailyDesktop {
             .unwrap_or_else(|| "No gallery".to_string())
     }
 
+    /// The app logo as a texture, loaded once.
+    fn ensure_logo_texture(&mut self, ctx: &egui::Context) -> TextureHandle {
+        if self.logo_texture.is_none() {
+            let icon = load_icon();
+            let img = ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            self.logo_texture =
+                Some(ctx.load_texture("app_logo_small", img, egui::TextureOptions::LINEAR));
+        }
+        self.logo_texture.as_ref().unwrap().clone()
+    }
+
     /// Large preview card: the picture with overlay arrows, the
     /// "Preview · not your active wallpaper" tag and the caption.
     /// While nothing is loaded, an animated spinner keeps the same space.
@@ -3869,21 +3962,47 @@ impl DailyDesktop {
                 egui::Sense::hover(),
             );
             ui.painter().rect_filled(rect, egui::Rounding::same(10.0), p.card);
-            let spinner_rect = egui::Rect::from_center_size(
-                rect.center() + egui::vec2(0.0, -12.0),
-                egui::vec2(42.0, 42.0),
-            );
-            egui::Spinner::new()
-                .size(42.0)
-                .color(p.accent)
-                .paint_at(ui, spinner_rect);
-            ui.painter().text(
-                rect.center() + egui::vec2(0.0, 28.0),
-                egui::Align2::CENTER_CENTER,
-                loading_text,
-                regular(13.0),
-                p.secondary,
-            );
+            if self.fetching {
+                // Animated loading indicator while the pictures arrive.
+                let spinner_rect = egui::Rect::from_center_size(
+                    rect.center() + egui::vec2(0.0, -12.0),
+                    egui::vec2(42.0, 42.0),
+                );
+                egui::Spinner::new()
+                    .size(42.0)
+                    .color(p.accent)
+                    .paint_at(ui, spinner_rect);
+                ui.painter().text(
+                    rect.center() + egui::vec2(0.0, 28.0),
+                    egui::Align2::CENTER_CENTER,
+                    loading_text,
+                    regular(13.0),
+                    p.secondary,
+                );
+            } else {
+                // Nothing to show: a faded logo stands in for the picture.
+                let tex = self.ensure_logo_texture(ctx);
+                let side = 96.0_f32
+                    .min(rect.height() * 0.3)
+                    .min(rect.width() * 0.3);
+                let image_rect = egui::Rect::from_center_size(
+                    rect.center() + egui::vec2(0.0, -18.0),
+                    egui::vec2(side, side),
+                );
+                ui.painter().image(
+                    tex.id(),
+                    image_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::from_white_alpha(150),
+                );
+                ui.painter().text(
+                    rect.center() + egui::vec2(0.0, 64.0),
+                    egui::Align2::CENTER_CENTER,
+                    loading_text,
+                    regular(13.0),
+                    p.secondary,
+                );
+            }
         }
     }
 
@@ -3910,29 +4029,20 @@ impl DailyDesktop {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            let apply = ui
-                .add_enabled_ui(has_images, |ui| {
-                    primary_button(ui, "Set as wallpaper", Icon::Monitor, main_w)
-                })
-                .inner;
+            let apply =
+                primary_button(ui, "Set as wallpaper", Icon::Monitor, main_w, has_images);
             if apply.clicked() {
                 self.apply_selected();
                 self.reset_timer();
             }
-            let star = ui
-                .add_enabled_ui(sel_url.is_some(), |ui| {
-                    square_button(ui, Icon::Star(sel_is_fav), false)
-                })
-                .inner;
+            let star = square_button(ui, Icon::Star(sel_is_fav), false, sel_url.is_some());
             if star.clicked() {
                 self.toggle_favorite(self.selected);
             }
             if sel_url.is_none() {
-                let _ = star.on_disabled_hover_text("This image has no address to save.");
+                let _ = star.on_hover_text("This image has no address to save.");
             }
-            let del = ui
-                .add_enabled_ui(has_images, |ui| square_button(ui, Icon::Trash, true))
-                .inner;
+            let del = square_button(ui, Icon::Trash, true, has_images);
             if del.clicked() {
                 self.delete_wallpaper(self.selected);
             }
@@ -4131,6 +4241,27 @@ impl DailyDesktop {
         let thumb_w = (inner_w - gap * (cols as f32 - 1.0)) / cols as f32;
         let thumb_h = if wide { thumb_w * 10.0 / 16.0 } else { 104.0 };
         let row_stride = thumb_h + gap;
+        // Favourites whose link could not be loaded (dead link or offline)
+        // are still listed as placeholders, so the count never lies.
+        let missing: Vec<String> = if self.favourites_view && !self.fetching {
+            let loaded: std::collections::HashSet<&str> = self
+                .wallpapers
+                .iter()
+                .filter_map(|w| w.url.as_deref())
+                .collect();
+            self.favorites
+                .iter()
+                .filter(|u| {
+                    let u = u.as_str();
+                    !loaded.contains(u) && !self.is_hidden(u)
+                })
+                .take(MAX_FAVOURITES_SHOWN)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let items = self.wallpapers.len() + missing.len();
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("gallery_scroll")
             .scroll_bar_visibility(
@@ -4144,7 +4275,7 @@ impl DailyDesktop {
             // row peeks out.
             scroll = scroll.max_height(row_stride * 3.0 - gap + pad * 2.0);
         }
-        if self.wallpapers.is_empty() {
+        if self.wallpapers.is_empty() && missing.is_empty() {
             let msg = if self.fetching {
                 "Pictures will appear here one by one as they arrive…"
             } else if self.favourites_view {
@@ -4161,16 +4292,21 @@ impl DailyDesktop {
         }
         // Only the rows on screen are laid out, so only their thumbnails are
         // turned into textures.
-        let rows = (self.wallpapers.len() + cols - 1) / cols;
+        let rows = (items + cols - 1) / cols;
         scroll.show_rows(ui, row_stride, rows, |ui, row_range| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
                 for row in row_range {
                     let row_start = row * cols;
-                    let row_end = (row_start + cols).min(self.wallpapers.len());
+                    let row_end = (row_start + cols).min(items);
                     ui.horizontal(|ui| {
                         ui.add_space(pad);
                         for idx in row_start..row_end {
+                            if idx >= self.wallpapers.len() {
+                                let url = missing[idx - self.wallpapers.len()].clone();
+                                self.missing_tile(ui, ctx, &url, thumb_w, thumb_h);
+                                continue;
+                            }
                             let tex = self.wallpapers[idx].thumb_texture(ctx, idx);
                             let tex_size = tex.size_vec2();
                             let title = self.wallpapers[idx].title.clone();
@@ -4286,6 +4422,49 @@ impl DailyDesktop {
                     });
                 }
             });
+        });
+    }
+
+    /// Placeholder for a favourite whose link can't be loaded: keeps it
+    /// visible (and removable) instead of silently dropping it.
+    fn missing_tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        url: &str,
+        w: f32,
+        h: f32,
+    ) {
+        let p = palette(ui);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+        ui.painter()
+            .rect(rect, 8.0, p.card, egui::Stroke::new(1.0_f32, p.border));
+        let tex = self.ensure_logo_texture(ctx);
+        let side = (h * 0.45).min(w * 0.28);
+        ui.painter().image(
+            tex.id(),
+            egui::Rect::from_center_size(
+                rect.center() - egui::vec2(0.0, h * 0.12),
+                egui::vec2(side, side),
+            ),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::from_white_alpha(110),
+        );
+        ui.painter().text(
+            rect.center() + egui::vec2(0.0, h * 0.3),
+            egui::Align2::CENTER_CENTER,
+            favourite_title(url),
+            regular(11.0),
+            p.secondary,
+        );
+        let resp = resp.on_hover_text(
+            "This saved link can't be loaded. Right-click to remove it from favourites.",
+        );
+        resp.context_menu(|ui| {
+            if ui.button("Remove from favourites").clicked() {
+                self.favorites.retain(|f| f != url);
+                ui.close_menu();
+            }
         });
     }
 
@@ -5245,16 +5424,8 @@ impl eframe::App for DailyDesktop {
         ctx.set_style(style);
 
         // The small logo shown in the title bar (the exe icon comes from
-        // build.rs separately).
-        if self.logo_texture.is_none() {
-            let icon = load_icon();
-            let img = ColorImage::from_rgba_unmultiplied(
-                [icon.width as usize, icon.height as usize],
-                &icon.rgba,
-            );
-            self.logo_texture =
-                Some(ctx.load_texture("app_logo_small", img, egui::TextureOptions::LINEAR));
-        }
+        // build.rs separately) and used as the empty-preview placeholder.
+        let _ = self.ensure_logo_texture(ctx);
 
         egui::TopBottomPanel::top("top_bar")
             .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill))
