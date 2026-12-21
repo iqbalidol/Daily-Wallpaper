@@ -4238,7 +4238,7 @@ impl DailyDesktop {
         let gap = 10.0_f32;
         // Margin around the cells so the selected outline (3 px stroke,
         // 2 px offset) is never clipped by the scroll area.
-        let pad = 6.0_f32;
+        let pad = 8.0_f32;
         let bar_w = ui.spacing().scroll.allocated_width();
         let inner_w = (ui.available_width() - bar_w - pad * 2.0).max(160.0);
         // One column: 3 fixed columns. Two panels: auto-fill with a 160 px
@@ -4249,7 +4249,9 @@ impl DailyDesktop {
             3
         };
         let thumb_w = (inner_w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let thumb_h = if wide { thumb_w * 10.0 / 16.0 } else { 104.0 };
+        // Wallpapers are 16:9, so a 16:9 tile shows them whole; pictures with
+        // another aspect are cropped (never stretched).
+        let thumb_h = thumb_w * 9.0 / 16.0;
         let row_stride = thumb_h + gap;
         // Favourites whose link could not be loaded (dead link or offline)
         // are still listed as placeholders, so the count never lies.
@@ -4283,7 +4285,7 @@ impl DailyDesktop {
         } else {
             // Exactly 3 rows tall (plus the padding), so no sliver of a 4th
             // row peeks out.
-            scroll = scroll.max_height(row_stride * 3.0 - gap + pad * 2.0);
+            scroll = scroll.max_height(row_stride * 3.0 - gap + pad);
         }
         if self.wallpapers.is_empty() && missing.is_empty() {
             let msg = if self.fetching {
@@ -4328,39 +4330,29 @@ impl DailyDesktop {
                                 .as_deref()
                                 .map(|u| self.is_favorite(u))
                                 .unwrap_or(false);
-                            // Whole picture inside the tile, centered and
-                            // keeping its aspect (never stretched or cropped).
-                            let (slot, _) = ui.allocate_exact_size(
-                                egui::vec2(thumb_w, thumb_h),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(slot, 8.0, p.card);
+                            // Fill the tile, cropping (never stretching) when
+                            // the picture has another aspect.
                             let tex_aspect = tex_size.x / tex_size.y.max(1.0);
                             let slot_aspect = thumb_w / thumb_h;
-                            let img_size = if tex_aspect > slot_aspect {
-                                egui::vec2(thumb_w, thumb_w / tex_aspect)
+                            let (uw, uh) = if tex_aspect > slot_aspect {
+                                (slot_aspect / tex_aspect, 1.0)
                             } else {
-                                egui::vec2(thumb_h * tex_aspect, thumb_h)
+                                (1.0, tex_aspect / slot_aspect)
                             };
-                            let resp = ui
-                                .allocate_new_ui(
-                                    egui::UiBuilder::new()
-                                        .max_rect(egui::Rect::from_center_size(
-                                            slot.center(),
-                                            img_size,
-                                        ))
-                                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Image::new((tex.id(), tex_size))
-                                                .fit_to_exact_size(img_size)
-                                                .rounding(8.0)
-                                                .sense(egui::Sense::click()),
-                                        )
-                                    },
-                                )
-                                .inner;
-                            let rect = slot;
+                            let u0 = (1.0 - uw) / 2.0;
+                            let v0 = (1.0 - uh) / 2.0;
+                            let uv_rect = egui::Rect::from_min_max(
+                                egui::pos2(u0, v0),
+                                egui::pos2(u0 + uw, v0 + uh),
+                            );
+                            let resp = ui.add(
+                                egui::Image::new((tex.id(), egui::vec2(thumb_w, thumb_h)))
+                                    .uv(uv_rect)
+                                    .maintain_aspect_ratio(false)
+                                    .rounding(8.0)
+                                    .sense(egui::Sense::click()),
+                            );
+                            let rect = resp.rect;
 
                             ui.painter().rect_stroke(
                                 rect,
