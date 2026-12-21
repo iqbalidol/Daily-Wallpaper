@@ -398,7 +398,14 @@ fn decode_image(
     } else {
         dyn_img.to_rgba8()
     };
-    let thumb = image::imageops::thumbnail(&shown, THUMB_MAX, THUMB_MAX);
+    // Small copy for the gallery grid. `thumbnail` does not keep the aspect
+    // ratio (it fills the requested size exactly), so ask for proportional
+    // dimensions ourselves.
+    let scale = (THUMB_MAX as f32 / shown.width() as f32)
+        .min(THUMB_MAX as f32 / shown.height() as f32);
+    let tw = ((shown.width() as f32 * scale).round() as u32).max(1);
+    let th = ((shown.height() as f32 * scale).round() as u32).max(1);
+    let thumb = image::imageops::thumbnail(&shown, tw, th);
     let source_bytes = Arc::new(bytes);
     let original_bytes = if needs_shrink {
         None
