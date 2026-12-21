@@ -2446,14 +2446,24 @@ fn segmented(ui: &mut egui::Ui, id: egui::Id, items: &[(String, bool)]) -> Optio
     let widths: Vec<f32> = items
         .iter()
         .map(|(t, _)| {
-            ui.painter()
+            // Favourites uses the semibold face when selected: size the pill
+            // for the wider of the two so the text never spills over.
+            let normal = ui
+                .painter()
                 .layout_no_wrap(t.clone(), font.clone(), p.secondary)
                 .size()
-                .x
-                + 22.0
+                .x;
+            let selected = ui
+                .painter()
+                .layout_no_wrap(t.clone(), font_sel.clone(), p.text)
+                .size()
+                .x;
+            normal.max(selected) + 22.0
         })
         .collect();
-    let total: f32 = widths.iter().sum::<f32>() + 6.0;
+    let gap = 4.0_f32;
+    let total: f32 =
+        widths.iter().sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + 6.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(total, 30.0), egui::Sense::hover());
     ui.painter()
         .rect(rect, 8.0, p.card, egui::Stroke::new(1.0_f32, p.border));
@@ -2486,7 +2496,7 @@ fn segmented(ui: &mut egui::Ui, id: egui::Id, items: &[(String, bool)]) -> Optio
         if r.clicked() {
             clicked = Some(i);
         }
-        x += w;
+        x += w + gap;
     }
     clicked
 }
@@ -4296,6 +4306,9 @@ impl DailyDesktop {
         scroll.show_rows(ui, row_stride, rows, |ui, row_range| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                // Room above the first row so the selected outline is not
+                // clipped by the scroll viewport.
+                ui.add_space(pad);
                 for row in row_range {
                     let row_start = row * cols;
                     let row_end = (row_start + cols).min(items);
@@ -4315,30 +4328,39 @@ impl DailyDesktop {
                                 .as_deref()
                                 .map(|u| self.is_favorite(u))
                                 .unwrap_or(false);
+                            // Whole picture inside the tile, centered and
+                            // keeping its aspect (never stretched or cropped).
+                            let (slot, _) = ui.allocate_exact_size(
+                                egui::vec2(thumb_w, thumb_h),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(slot, 8.0, p.card);
                             let tex_aspect = tex_size.x / tex_size.y.max(1.0);
                             let slot_aspect = thumb_w / thumb_h;
-                            let (uw, uh) = if tex_aspect > slot_aspect {
-                                (slot_aspect / tex_aspect, 1.0)
+                            let img_size = if tex_aspect > slot_aspect {
+                                egui::vec2(thumb_w, thumb_w / tex_aspect)
                             } else {
-                                (1.0, tex_aspect / slot_aspect)
+                                egui::vec2(thumb_h * tex_aspect, thumb_h)
                             };
-                            let u0 = (1.0 - uw) / 2.0;
-                            let v0 = (1.0 - uh) / 2.0;
-                            let uv_rect = egui::Rect::from_min_max(
-                                egui::pos2(u0, v0),
-                                egui::pos2(u0 + uw, v0 + uh),
-                            );
-
-                            let img = egui::Image::new((
-                                tex.id(),
-                                egui::vec2(thumb_w, thumb_h),
-                            ))
-                            .uv(uv_rect)
-                            .maintain_aspect_ratio(false)
-                            .rounding(8.0)
-                            .sense(egui::Sense::click());
-                            let resp = ui.add(img);
-                            let rect = resp.rect;
+                            let resp = ui
+                                .allocate_new_ui(
+                                    egui::UiBuilder::new()
+                                        .max_rect(egui::Rect::from_center_size(
+                                            slot.center(),
+                                            img_size,
+                                        ))
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Image::new((tex.id(), tex_size))
+                                                .fit_to_exact_size(img_size)
+                                                .rounding(8.0)
+                                                .sense(egui::Sense::click()),
+                                        )
+                                    },
+                                )
+                                .inner;
+                            let rect = slot;
 
                             ui.painter().rect_stroke(
                                 rect,
@@ -4436,29 +4458,68 @@ impl DailyDesktop {
         h: f32,
     ) {
         let p = palette(ui);
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
         ui.painter()
             .rect(rect, 8.0, p.card, egui::Stroke::new(1.0_f32, p.border));
         let tex = self.ensure_logo_texture(ctx);
-        let side = (h * 0.45).min(w * 0.28);
+        let side = (h * 0.4).min(w * 0.26);
         ui.painter().image(
             tex.id(),
             egui::Rect::from_center_size(
-                rect.center() - egui::vec2(0.0, h * 0.12),
+                rect.center() - egui::vec2(0.0, h * 0.18),
                 egui::vec2(side, side),
             ),
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             Color32::from_white_alpha(110),
         );
         ui.painter().text(
-            rect.center() + egui::vec2(0.0, h * 0.3),
+            rect.center() + egui::vec2(0.0, h * 0.2),
             egui::Align2::CENTER_CENTER,
             favourite_title(url),
             regular(11.0),
-            p.secondary,
+            p.text,
         );
+        ui.painter().text(
+            rect.center() + egui::vec2(0.0, h * 0.36),
+            egui::Align2::CENTER_CENTER,
+            "Unavailable",
+            regular(10.0),
+            p.danger.gamma_multiply(0.8),
+        );
+
+        // A visible remove button, so a dead favourite is easy to clean up.
+        let close = egui::Rect::from_center_size(
+            rect.right_top() + egui::vec2(-12.0, 12.0),
+            egui::vec2(18.0, 18.0),
+        );
+        let cresp = ui.interact(
+            close,
+            egui::Id::new(("missing_remove", url)),
+            egui::Sense::click(),
+        );
+        ui.painter().circle_filled(
+            close.center(),
+            9.0,
+            if cresp.hovered() { p.hover } else { p.card },
+        );
+        ui.painter()
+            .circle_stroke(close.center(), 9.0, egui::Stroke::new(1.0_f32, p.border));
+        let c = close.center();
+        let s = 3.0;
+        ui.painter().line_segment(
+            [c + egui::vec2(-s, -s), c + egui::vec2(s, s)],
+            egui::Stroke::new(1.4_f32, p.secondary),
+        );
+        ui.painter().line_segment(
+            [c + egui::vec2(s, -s), c + egui::vec2(-s, s)],
+            egui::Stroke::new(1.4_f32, p.secondary),
+        );
+        if cresp.clicked() {
+            self.favorites.retain(|f| f != url);
+        }
+
         let resp = resp.on_hover_text(
-            "This saved link can't be loaded. Right-click to remove it from favourites.",
+            "This saved link can't be loaded. Remove it with the × or right-click.",
         );
         resp.context_menu(|ui| {
             if ui.button("Remove from favourites").clicked() {
