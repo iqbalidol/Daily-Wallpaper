@@ -1,3 +1,0 @@
-DBG hide frame, left=2
-DBG hide frame, left=1
-DBG hide frame, left=0
