@@ -2673,6 +2673,9 @@ struct DailyDesktop {
     last_applied_unix: u64,
     startup_refresh_pending: bool,
     start_hidden: bool,
+    /// Frames left to hide the window again when started silently: eframe
+    /// always shows it after its first paint, even when created hidden.
+    hide_frames: u8,
     start_with_windows: bool,
     theme_mode: ThemeMode,
     last_persist: Instant,
@@ -2858,6 +2861,7 @@ impl DailyDesktop {
             last_applied_unix: saved.as_ref().map(|s| s.last_applied_unix).unwrap_or(0),
             startup_refresh_pending: true,
             start_hidden,
+            hide_frames: if start_hidden { 3 } else { 0 },
             // The Run registry value is what Windows actually starts at
             // sign-in, so it wins over a stale settings file.
             start_with_windows: run_at_startup_enabled(),
@@ -5366,6 +5370,14 @@ impl DailyDesktop {
 impl eframe::App for DailyDesktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.retired_textures.clear();
+        // eframe shows the window after its first paint even when it was
+        // created hidden (its post_rendering calls set_visible(true)). When
+        // launched silently at sign-in, hide it again for a few frames so it
+        // really stays in the tray.
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         if self.show_add_feed {
             // The modal owns the input: don't let the page scroll behind it.
             ctx.input_mut(|i| {
