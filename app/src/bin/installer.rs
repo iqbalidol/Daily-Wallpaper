@@ -29,6 +29,15 @@ fn main() {
 fn install() -> Result<(), String> {
     println!("Installing Wonderful Indonesia Wallpaper v{} …", env!("CARGO_PKG_VERSION"));
 
+    // A running copy locks daily_desktop.exe, so overwriting it would fail
+    // with "access denied". Stop every instance first (a dev build too: the
+    // single-instance lock would also swallow the launch at the end).
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/IM", "daily_desktop.exe"])
+        .output();
+    // Give Windows a moment to release the file handles.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .ok_or("Could not find your user folder")?;
@@ -94,9 +103,21 @@ fn install() -> Result<(), String> {
 }
 
 fn write_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
-    let mut f = std::fs::File::create(path)
-        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    f.write_all(bytes)
-        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    Ok(())
+    // The old process may take a moment to release the file after being
+    // stopped, so retry briefly before giving up.
+    let mut last = String::new();
+    for attempt in 0..5 {
+        match std::fs::File::create(path) {
+            Ok(mut f) => {
+                return f
+                    .write_all(bytes)
+                    .map_err(|e| format!("Could not write {}: {e}", path.display()));
+            }
+            Err(e) => last = e.to_string(),
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    Err(format!("Could not write {}: {last}", path.display()))
 }
