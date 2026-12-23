@@ -31,8 +31,6 @@ fn main() {
     };
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let rc_path = out_dir.join("app_icon.rc");
-    let res_path = out_dir.join("app_icon.res");
     let icon_escaped = icon.display().to_string().replace('\\', "\\\\");
     // The exe's Properties dialog should show the real version, not 1.0.0.0.
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
@@ -45,44 +43,57 @@ fn main() {
         parts.next().unwrap_or(0),
         parts.next().unwrap_or(0),
     );
-    let rc_text = format!(
-        "1 ICON \"{icon_escaped}\"\n\
-         1 VERSIONINFO\n\
-         FILEVERSION {v0},{v1},{v2},{v3}\n\
-         PRODUCTVERSION {v0},{v1},{v2},{v3}\n\
-         BEGIN\n\
-           BLOCK \"StringFileInfo\"\n\
-           BEGIN\n\
-             BLOCK \"040904B0\"\n\
+    // The app and the installer each get the icon plus their own metadata.
+    for (bin, description, original) in [
+        (
+            "daily_desktop",
+            "Wonderful Indonesia Wallpaper",
+            "daily_desktop.exe",
+        ),
+        (
+            "installer",
+            "Wonderful Indonesia Wallpaper Setup",
+            "installer.exe",
+        ),
+    ] {
+        let rc_path = out_dir.join(format!("{bin}.rc"));
+        let res_path = out_dir.join(format!("{bin}.res"));
+        let rc_text = format!(
+            "1 ICON \"{icon_escaped}\"\n\
+             1 VERSIONINFO\n\
+             FILEVERSION {v0},{v1},{v2},{v3}\n\
+             PRODUCTVERSION {v0},{v1},{v2},{v3}\n\
              BEGIN\n\
-               VALUE \"ProductName\", \"Wonderful Indonesia Wallpaper\"\n\
-               VALUE \"FileDescription\", \"Wonderful Indonesia Wallpaper\"\n\
-               VALUE \"FileVersion\", \"{version}\"\n\
-               VALUE \"ProductVersion\", \"{version}\"\n\
-               VALUE \"OriginalFilename\", \"daily_desktop.exe\"\n\
-             END\n\
-           END\n\
-           BLOCK \"VarFileInfo\"\n\
-           BEGIN\n\
-             VALUE \"Translation\", 0x409, 1200\n\
-           END\n\
-         END\n"
-    );
-    std::fs::write(&rc_path, rc_text).expect("write rc file");
+               BLOCK \"StringFileInfo\"\n\
+               BEGIN\n\
+                 BLOCK \"040904B0\"\n\
+                 BEGIN\n\
+                   VALUE \"ProductName\", \"Wonderful Indonesia Wallpaper\"\n\
+                   VALUE \"FileDescription\", \"{description}\"\n\
+                   VALUE \"FileVersion\", \"{version}\"\n\
+                   VALUE \"ProductVersion\", \"{version}\"\n\
+                   VALUE \"OriginalFilename\", \"{original}\"\n\
+                 END\n\
+               END\n\
+               BLOCK \"VarFileInfo\"\n\
+               BEGIN\n\
+                 VALUE \"Translation\", 0x409, 1200\n\
+               END\n\
+             END\n"
+        );
+        std::fs::write(&rc_path, rc_text).expect("write rc file");
 
-    let status = Command::new(&rc)
-        .args(["/nologo", "/fo"])
-        .arg(&res_path)
-        .arg(&rc_path)
-        .status()
-        .expect("run rc.exe");
-    if !status.success() {
-        panic!("rc.exe failed with {status}");
+        let status = Command::new(&rc)
+            .args(["/nologo", "/fo"])
+            .arg(&res_path)
+            .arg(&rc_path)
+            .status()
+            .expect("run rc.exe");
+        if !status.success() {
+            panic!("rc.exe failed with {status}");
+        }
+        println!("cargo:rustc-link-arg-bin={bin}={}", res_path.display());
     }
-    println!(
-        "cargo:rustc-link-arg-bin=daily_desktop={}",
-        res_path.display()
-    );
 }
 
 /// Write `$OUT_DIR/payload_feeds.rs` listing every `Gallery/*.json` file, so
