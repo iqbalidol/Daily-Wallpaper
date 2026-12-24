@@ -9,6 +9,11 @@ a tray icon, a change schedule, and multi-monitor support.
 ## Features
 
 - **Galleries from JSON feeds**: add image sources via a JSON URL, or use the bundled galleries.
+- **All Images**: the last entry in the gallery dropdown combines every gallery in one list.
+  If some pictures are not saved yet, a confirmation shows how many and the approximate
+  download size before downloading them; a progress bar follows loading.
+- **Shared cache**: pictures already downloaded by any gallery are reused by the others,
+  and only a small thumbnail plus the file bytes are kept in memory for each picture.
 - **Automatic wallpaper changes** at an interval (1 minute – once a day), or the
   **Set as wallpaper** button at any time.
 - **Multi-monitor**: pick `All displays` or a specific monitor; each screen can have
@@ -24,7 +29,7 @@ a tray icon, a change schedule, and multi-monitor support.
 
 A one-file installer is available on the **Releases** page:
 
-1. Download `WonderfulIndonesiaWallpaper-Setup.exe`.
+1. Download `WonderfulIndonesiaWallpaper-Setup-v0.1.6.exe`.
 2. Run it. The app installs to `%LOCALAPPDATA%\Programs\Wonderful Indonesia Wallpaper`
    and a Start Menu shortcut is created automatically.
 
@@ -44,8 +49,11 @@ cargo build --release --bin daily_desktop
 
 # installer (after the release build above)
 cargo build --release --bin installer
-Copy-Item target\release\installer.exe dist\WonderfulIndonesiaWallpaper-Setup.exe
+Copy-Item target\release\installer.exe dist\WonderfulIndonesiaWallpaper-Setup-v0.1.6.exe
 ```
+
+`app\make-installer.bat` runs both release builds and names the installer from the
+version in `Cargo.toml`.
 
 Run directly:
 

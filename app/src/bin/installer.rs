@@ -51,6 +51,26 @@ fn install() -> Result<(), String> {
     let feeds_dir = dir.join("feeds");
     std::fs::create_dir_all(&feeds_dir)
         .map_err(|e| format!("Could not create {}: {e}", feeds_dir.display()))?;
+    // Drop gallery files from older installs that are no longer bundled
+    // (for example the old separate `yogya.json`).
+    if let Ok(rd) = std::fs::read_dir(&feeds_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.to_ascii_lowercase().ends_with(".json") {
+                continue;
+            }
+            let bundled = PAYLOAD_FEEDS
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case(&name));
+            if !bundled {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
     for (name, bytes) in PAYLOAD_FEEDS {
         write_file(&feeds_dir.join(name), bytes)?;
     }

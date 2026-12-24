@@ -23,15 +23,20 @@ const LOCAL_SOURCE: &str = "local://images";
 /// Pseudo-address of the virtual Favourites gallery: it gathers the marked
 /// pictures from every gallery and never downloads anything itself.
 const FAV_SOURCE: &str = "fav://images";
+/// Virtual gallery that combines every installed and bundled feed in one
+/// list. Its pictures are still downloaded lazily when it is selected.
+const ALL_SOURCE: &str = "all://images";
+const ALL_DISPLAY_NAME: &str = "All Images";
+/// Rough size of one not-yet-cached picture, used for the download estimate
+/// shown before All Images starts downloading.
+const APPROX_IMAGE_BYTES: u64 = 360 * 1024;
 /// Installed feed files are addressed with this pseudo-URL prefix: the file
 /// named after it lives in `feeds\` next to the exe (or the exe folder for
-/// older installs), so `sample://yogya.json` = `feeds\yogya.json`.
+/// older installs), so `sample://01 Flat Architectural Icon.json` is that file.
 const SAMPLE_PREFIX: &str = "sample://";
 // Feed lists embedded at build time (`Gallery\*.json`), so every bundled
 // gallery is available even when the app runs without the installer.
 include!(concat!(env!("OUT_DIR"), "/payload_feeds.rs"));
-/// Display name of the bundled Jogja gallery (`yogya.json`).
-const SAMPLE_FEED_NAME: &str = "Yogyakarta";
 /// Keep local picture sets small: every one is decoded and kept as a texture.
 const MAX_LOCAL_IMAGES: usize = 20;
 const MAX_LOCAL_PER_PICK: usize = 10;
@@ -183,20 +188,30 @@ fn main() -> eframe::Result<()> {
 struct Wallpaper {
     title: String,
     copyright: String,
-    image: ColorImage,
-    /// Small copy for the gallery grid: the full-size texture is only
-    /// uploaded when the picture is previewed or applied.
-    thumb_image: ColorImage,
+    /// Small copy for the gallery grid, dropped once uploaded as a texture.
+    thumb_image: Option<ColorImage>,
     /// Address this image came from (None for images without one). Used as
     /// the stable key for favourites and for hiding deleted images.
     url: Option<String>,
-    /// Original, untouched file bytes when the source image was small enough
-    /// to keep as-is — applying these preserves its exact colour.
-    original_bytes: Option<Vec<u8>>,
-    texture: Option<TextureHandle>,
+    /// The downloaded file exactly as received. The full-size picture is
+    /// decoded and uploaded only while it is previewed or applied, so holding
+    /// a whole gallery costs a thumbnail plus the file bytes per picture.
+    source_bytes: Arc<Vec<u8>>,
+    orig_w: u32,
+    orig_h: u32,
     thumb_texture: Option<TextureHandle>,
     #[allow(dead_code)]
     from_feed: bool,
+}
+
+/// The one full-size picture decoded for the preview card. When the selection
+/// changes the old texture is retired and the previous pixels are released.
+/// Keeping the source `Arc` alive also guarantees its address cannot be reused
+/// by a different picture while this preview is cached.
+struct PreviewCache {
+    index: usize,
+    source: Arc<Vec<u8>>,
+    texture: TextureHandle,
 }
 
 /// One feed image after decoding, ready to become a wallpaper.
@@ -208,15 +223,11 @@ struct FetchedImage {
     copyright: String,
     orig_w: u32,
     orig_h: u32,
-    shown: Arc<image::RgbaImage>,
     /// Small copy for the gallery grid, made while the picture is decoded.
     thumb: Arc<image::RgbaImage>,
     /// The downloaded file exactly as received; this is what the disk cache
     /// stores (writing it is instant, no slow re-encoding needed).
     source_bytes: Arc<Vec<u8>>,
-    /// Untouched bytes when Windows can use the file as-is (small
-    /// JPEG/PNG/BMP), otherwise None and the desktop gets the shrunk copy.
-    original_bytes: Option<Arc<Vec<u8>>>,
 }
 
 /// What the disk cache needs for one downloaded image. It deliberately holds
@@ -233,18 +244,16 @@ struct CachedItem {
 
 impl FetchedImage {
     fn into_wallpaper(self) -> Wallpaper {
-        let (w, h) = (self.shown.width() as usize, self.shown.height() as usize);
-        let color = ColorImage::from_rgba_unmultiplied([w, h], self.shown.as_raw());
         let (tw, th) = (self.thumb.width() as usize, self.thumb.height() as usize);
         let thumb = ColorImage::from_rgba_unmultiplied([tw, th], self.thumb.as_raw());
         Wallpaper {
             title: self.title,
             copyright: self.copyright,
-            image: color,
-            thumb_image: thumb,
+            thumb_image: Some(thumb),
             url: Some(self.url),
-            original_bytes: self.original_bytes.as_deref().cloned(),
-            texture: None,
+            source_bytes: self.source_bytes,
+            orig_w: self.orig_w,
+            orig_h: self.orig_h,
             thumb_texture: None,
             from_feed: true,
         }
@@ -252,24 +261,14 @@ impl FetchedImage {
 }
 
 impl Wallpaper {
-    fn texture(&mut self, ctx: &egui::Context, idx: usize) -> TextureHandle {
-        if self.texture.is_none() {
-            self.texture = Some(ctx.load_texture(
-                format!("wallpaper_{idx}"),
-                self.image.clone(),
-                egui::TextureOptions::LINEAR,
-            ));
-        }
-        self.texture.as_ref().unwrap().clone()
-    }
-
-    /// Small texture for the gallery grid (the full one is uploaded only
-    /// when the picture is previewed or applied).
+    /// Small texture for the gallery grid (the full picture is decoded and
+    /// uploaded only while it is previewed or applied).
     fn thumb_texture(&mut self, ctx: &egui::Context, idx: usize) -> TextureHandle {
         if self.thumb_texture.is_none() {
+            let image = self.thumb_image.take().expect("wallpaper thumbnail");
             self.thumb_texture = Some(ctx.load_texture(
                 format!("thumb_{idx}"),
-                self.thumb_image.clone(),
+                image,
                 egui::TextureOptions::LINEAR,
             ));
         }
@@ -308,6 +307,8 @@ enum NetMsg {
         index: usize,
         total: usize,
     },
+    /// Progress of the active load (pictures handled so far / total).
+    Progress { done: usize, total: usize },
     /// The picture addresses the feed currently lists, sent before the
     /// pictures so the app can drop saved ones that disappeared.
     FeedEntries(Vec<String>),
@@ -373,7 +374,7 @@ fn parse_feed_entries(body: &serde_json::Value) -> Result<Vec<FeedEntry>, String
 
 /// Decode already-read image bytes (feed download or a local file).
 /// Longest side of the gallery thumbnails. Small textures upload fast and
-/// keep VRAM low; the full picture is uploaded only for the preview.
+/// keep VRAM low; the full picture is decoded only for the preview.
 const THUMB_MAX: u32 = 480;
 
 fn decode_image(
@@ -385,44 +386,41 @@ fn decode_image(
     let dyn_img = image::load_from_memory(&bytes).map_err(|e| format!("Bad image: {e}"))?;
     let orig_w = dyn_img.width();
     let orig_h = dyn_img.height();
-    // Windows only accepts JPEG/PNG/BMP as a wallpaper file, so WebP (and
-    // anything else) is re-encoded; the original bytes are kept only when the
-    // desktop can use them as-is.
-    let windows_ok = matches!(extension_of(&bytes), "jpg" | "png" | "bmp");
-    let needs_shrink = orig_w > 2560 || orig_h > 1440 || !windows_ok;
-    // Small enough: keep the original file untouched so its exact colour
-    // (profile included) reaches the desktop. Bigger: keep a shrunk copy
-    // within the 2560x1440 cap for display and applying.
-    let shown = if needs_shrink {
-        dyn_img.thumbnail(2560, 1440).to_rgba8()
-    } else {
-        dyn_img.to_rgba8()
-    };
     // Small copy for the gallery grid. `thumbnail` does not keep the aspect
     // ratio (it fills the requested size exactly), so ask for proportional
-    // dimensions ourselves.
-    let scale = (THUMB_MAX as f32 / shown.width() as f32)
-        .min(THUMB_MAX as f32 / shown.height() as f32);
-    let tw = ((shown.width() as f32 * scale).round() as u32).max(1);
-    let th = ((shown.height() as f32 * scale).round() as u32).max(1);
-    let thumb = image::imageops::thumbnail(&shown, tw, th);
+    // dimensions ourselves. The full-size pixels are dropped right away: only
+    // the original file bytes and the thumbnail are kept, and the full
+    // picture is decoded again when it is previewed or applied.
+    let scale = (THUMB_MAX as f32 / orig_w as f32)
+        .min(THUMB_MAX as f32 / orig_h as f32);
+    let tw = ((orig_w as f32 * scale).round() as u32).max(1);
+    let th = ((orig_h as f32 * scale).round() as u32).max(1);
+    let thumb = dyn_img.thumbnail(tw, th).to_rgba8();
+    drop(dyn_img);
     let source_bytes = Arc::new(bytes);
-    let original_bytes = if needs_shrink {
-        None
-    } else {
-        Some(Arc::clone(&source_bytes))
-    };
     Ok(FetchedImage {
         url,
         title,
         copyright,
         orig_w,
         orig_h,
-        shown: Arc::new(shown),
         thumb: Arc::new(thumb),
         source_bytes,
-        original_bytes,
     })
+}
+
+/// Decode the full-size picture from its original file bytes, capped to the
+/// 2560x1440 display size. Called only for the picture being previewed.
+fn decode_full_image(bytes: &[u8]) -> Result<ColorImage, String> {
+    let dyn_img = image::load_from_memory(bytes).map_err(|e| format!("Bad image: {e}"))?;
+    let img = if dyn_img.width() > 2560 || dyn_img.height() > 1440 {
+        dyn_img.thumbnail(2560, 1440)
+    } else {
+        dyn_img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    Ok(ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw()))
 }
 
 /// Download + decode one image (called on a worker thread).
@@ -529,16 +527,13 @@ fn strip_order_prefix(s: &str) -> &str {
     }
 }
 
-/// "yogya.json" -> "Yogyakarta", "raja-ampat.json" -> "Raja Ampat".
+/// "yogya.json" -> "Yogya", "raja-ampat.json" -> "Raja Ampat".
 fn feed_display_name(file: &str) -> String {
     let stem = if file.to_ascii_lowercase().ends_with(".json") {
         &file[..file.len() - 5]
     } else {
         file
     };
-    if stem.eq_ignore_ascii_case("yogya") {
-        return SAMPLE_FEED_NAME.to_string();
-    }
     strip_order_prefix(stem).split(['-', '_', ' '])
         .filter(|w| !w.is_empty())
         .map(|w| {
@@ -573,17 +568,86 @@ fn load_sample_feed(name: &str) -> Result<Vec<FeedEntry>, String> {
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
                 .map(|(_, bytes)| String::from_utf8_lossy(bytes).to_string())
         })
-        .or_else(|| {
-            if name.eq_ignore_ascii_case("yogya.json") {
-                Some(include_str!("../yogya.json").to_string())
-            } else {
-                None
-            }
-        })
         .ok_or_else(|| format!("Feed file {name} was not found."))?;
     let body: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("Feed is not valid JSON: {e}"))?;
     parse_feed_entries(&body)
+}
+
+/// Every installed/bundled gallery combined in dropdown order, with duplicate
+/// picture addresses removed. Used by the virtual "All Images" gallery: only
+/// the JSON lists are read here; pictures are still downloaded lazily when
+/// the gallery is shown.
+fn all_gallery_entries() -> Result<Vec<FeedEntry>, String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for src in installed_feeds() {
+        let Some(name) = src.url.strip_prefix(SAMPLE_PREFIX) else {
+            continue;
+        };
+        for entry in load_sample_feed(name)? {
+            if seen.insert(entry.url.clone()) {
+                out.push(entry);
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("No galleries found.".to_string());
+    }
+    Ok(out)
+}
+
+/// What the All Images confirmation needs to know before switching.
+struct AllImagesSummary {
+    total: usize,
+    missing: usize,
+    approx_bytes: u64,
+}
+
+/// Count the combined feed's pictures and how many are not cached yet, and
+/// estimate the total size (cached files count by their real size, missing
+/// ones use the average picture size).
+fn all_images_summary() -> Result<AllImagesSummary, String> {
+    let entries = all_gallery_entries()?;
+    let cached = global_cache_map();
+    let total = entries.len();
+    let mut missing = 0usize;
+    let mut approx_bytes = 0u64;
+    for entry in &entries {
+        match cached.get(&entry.url) {
+            Some(c) => {
+                let len = std::fs::metadata(cache_dir().join(&c.file))
+                    .map(|m| m.len())
+                    .unwrap_or(APPROX_IMAGE_BYTES);
+                approx_bytes = approx_bytes.saturating_add(len);
+            }
+            None => {
+                missing += 1;
+                approx_bytes = approx_bytes.saturating_add(APPROX_IMAGE_BYTES);
+            }
+        }
+    }
+    Ok(AllImagesSummary {
+        total,
+        missing,
+        approx_bytes,
+    })
+}
+
+/// Shown when All Images still has pictures to download.
+struct AllImagesPrompt {
+    total: usize,
+    missing: usize,
+    approx_bytes: u64,
+}
+
+/// Keep the virtual All Images entry at the end of the dropdown.
+fn ensure_all_feed_last(library: &mut Vec<FeedSource>) {
+    library.retain(|f| f.url != ALL_SOURCE);
+    library.push(FeedSource {
+        name: ALL_DISPLAY_NAME.to_string(),
+        url: ALL_SOURCE.to_string(),
+    });
 }
 
 /// How long the worker rests between two pictures. Downloads run one at a
@@ -599,6 +663,9 @@ const FETCH_PAUSE_MS: u64 = 150;
 fn fetch_feed(url: String, show_cached: bool, cancel: Arc<AtomicBool>, tx: Sender<NetMsg>) {
     std::thread::spawn(move || {
         let entries = (|| -> Result<Vec<FeedEntry>, String> {
+            if url == ALL_SOURCE {
+                return all_gallery_entries();
+            }
             if let Some(name) = url.strip_prefix(SAMPLE_PREFIX) {
                 return load_sample_feed(name);
             }
@@ -627,34 +694,64 @@ fn fetch_feed(url: String, show_cached: bool, cancel: Arc<AtomicBool>, tx: Sende
         if tx.send(NetMsg::FeedEntries(feed_urls.clone())).is_err() {
             return;
         }
+        let total = entries.len();
+        if tx.send(NetMsg::Progress { done: 0, total }).is_err() {
+            return;
+        }
 
-        // Show the saved copies of pictures that are still listed instead of
-        // downloading them again; only the missing ones are fetched.
-        let cached: Vec<CacheIndexEntry> = if show_cached {
-            load_cache_index(&url)
-                .into_iter()
-                .filter(|e| feed_urls.iter().any(|u| u == &e.url))
-                .filter(|e| cache_dir().join(&e.file).is_file())
-                .collect()
+        // Galleries share their cache. `show_cached` streams the saved pictures
+        // right away; All Images always shows and reuses cached files so it
+        // never downloads a picture an individual gallery already saved.
+        let show_cached = show_cached || url == ALL_SOURCE;
+        let reuse_cache = show_cached;
+        let cached_all = if reuse_cache {
+            global_cache_map()
         } else {
-            Vec::new()
+            std::collections::HashMap::new()
         };
-        let cached_urls: std::collections::HashSet<String> =
-            cached.iter().map(|e| e.url.clone()).collect();
-        if show_cached && !stream_cached_wallpapers(cached, &cancel, &tx) {
+        let mut cached_for_stream: Vec<CacheIndexEntry> = Vec::new();
+        let mut cached_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if reuse_cache {
+            for e in &entries {
+                if let Some(c) = cached_all.get(&e.url) {
+                    cached_urls.insert(e.url.clone());
+                    if show_cached {
+                        cached_for_stream.push(c.clone());
+                    }
+                }
+            }
+        }
+        let cached_count = cached_for_stream.len();
+        if show_cached
+            && !cached_for_stream.is_empty()
+            && !stream_cached_wallpapers(cached_for_stream, total, &cancel, &tx)
+        {
             return;
         }
         if cancel.load(Ordering::Relaxed) {
             return;
         }
 
-        let total = entries.len();
+        let mut processed = cached_count;
         for (idx, entry) in entries.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             if cached_urls.contains(&entry.url) {
-                // Already shown from the cache: nothing to download.
+                // Already shown from the cache (or skipped on an All Images
+                // re-check): nothing to download.
+                if !show_cached {
+                    processed += 1;
+                    if tx
+                        .send(NetMsg::Progress {
+                            done: processed.min(total),
+                            total,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 continue;
             }
             let done = idx + 1;
@@ -667,6 +764,16 @@ fn fetch_feed(url: String, show_cached: bool, cancel: Arc<AtomicBool>, tx: Sende
                 Err(e) => {
                     let _ = tx.send(NetMsg::Error(e));
                 }
+            }
+            processed += 1;
+            if tx
+                .send(NetMsg::Progress {
+                    done: processed.min(total),
+                    total,
+                })
+                .is_err()
+            {
+                return;
             }
             if idx + 1 < total {
                 std::thread::sleep(Duration::from_millis(FETCH_PAUSE_MS));
@@ -703,6 +810,7 @@ fn check_feed_url(url: String, tx: Sender<Result<usize, String>>) {
 fn fetch_local_images(paths: Vec<String>, cancel: Arc<AtomicBool>, tx: Sender<NetMsg>) {
     std::thread::spawn(move || {
         let total = paths.len();
+        let _ = tx.send(NetMsg::Progress { done: 0, total });
         for (idx, path) in paths.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return;
@@ -717,6 +825,9 @@ fn fetch_local_images(paths: Vec<String>, cancel: Arc<AtomicBool>, tx: Sender<Ne
                 Err(e) => {
                     let _ = tx.send(NetMsg::Error(format!("{}: {e}", path)));
                 }
+            }
+            if tx.send(NetMsg::Progress { done, total }).is_err() {
+                return;
             }
             if idx + 1 < total {
                 std::thread::sleep(Duration::from_millis(FETCH_PAUSE_MS));
@@ -764,25 +875,7 @@ fn fetch_favourite_images(
     std::thread::spawn(move || {
         let all_favourites = favourites.clone();
         // Every feed's cache index, keyed by picture URL.
-        let mut cached: std::collections::HashMap<String, CacheIndexEntry> =
-            std::collections::HashMap::new();
-        if let Ok(rd) = std::fs::read_dir(cache_dir()) {
-            for f in rd.flatten() {
-                let name = f.file_name().to_string_lossy().to_string();
-                if !(name.starts_with("index_") && name.ends_with(".json")) {
-                    continue;
-                }
-                let Ok(text) = std::fs::read_to_string(f.path()) else {
-                    continue;
-                };
-                let Ok(idx) = serde_json::from_str::<CacheIndex>(&text) else {
-                    continue;
-                };
-                for entry in idx.entries {
-                    cached.entry(entry.url.clone()).or_insert(entry);
-                }
-            }
-        }
+        let cached = global_cache_map();
 
         // Resolve in the saved order.
         let mut sources: Vec<FavouriteSource> = Vec::new();
@@ -802,6 +895,7 @@ fn fetch_favourite_images(
         }
 
         let total = sources.len();
+        let _ = tx.send(NetMsg::Progress { done: 0, total });
         let mut saved: Vec<CachedItem> = Vec::new();
         let mut failures = 0;
         for (index, source) in sources.into_iter().enumerate() {
@@ -850,6 +944,15 @@ fn fetch_favourite_images(
                 {
                     return;
                 }
+            }
+            if tx
+                .send(NetMsg::Progress {
+                    done: index + 1,
+                    total,
+                })
+                .is_err()
+            {
+                return;
             }
             // Give up early when the network is clearly unreachable.
             if failures >= 3 {
@@ -931,6 +1034,35 @@ fn load_cache_index(feed_url: &str) -> Vec<CacheIndexEntry> {
         .unwrap_or_default()
 }
 
+/// Every cached picture from every feed index, keyed by its picture URL, with
+/// the file checked on disk. Galleries share these files, so a picture cached
+/// by one gallery is reused by All Images (and by the other galleries) instead
+/// of being downloaded again.
+fn global_cache_map() -> std::collections::HashMap<String, CacheIndexEntry> {
+    let mut cached = std::collections::HashMap::new();
+    let dir = cache_dir();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for f in rd.flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("index_") && name.ends_with(".json")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(f.path()) else {
+                continue;
+            };
+            let Ok(idx) = serde_json::from_str::<CacheIndex>(&text) else {
+                continue;
+            };
+            for entry in idx.entries {
+                if dir.join(&entry.file).is_file() {
+                    cached.entry(entry.url.clone()).or_insert(entry);
+                }
+            }
+        }
+    }
+    cached
+}
+
 /// Save the images for a feed: the downloaded file itself per image (no
 /// re-encoding — that was slow enough to freeze the window) plus an
 /// index_<hash>.json. Only image files not referenced by any feed index are
@@ -975,25 +1107,38 @@ fn remove_feed_cache(feed_url: &str) {
     cleanup_orphan_cache_files();
 }
 
-/// Forget one image of a feed in the cache (used when the person deletes it
-/// from the list): drop its index entry and its file, then prune.
-fn remove_cached_url(feed_url: &str, url: &str) {
-    if feed_url.trim().is_empty() {
-        return;
+/// Forget one picture in the shared cache (used when the person deletes it
+/// from any gallery): drop matching entries from every feed index, then prune
+/// files that are no longer referenced.
+fn remove_cached_url(_feed_url: &str, url: &str) {
+    let dir = cache_dir();
+    let mut touched = false;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for f in rd.flatten() {
+            let name = f.file_name().to_string_lossy().to_string();
+            if !(name.starts_with("index_") && name.ends_with(".json")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(f.path()) else {
+                continue;
+            };
+            let Ok(mut index) = serde_json::from_str::<CacheIndex>(&text) else {
+                continue;
+            };
+            let before = index.entries.len();
+            index.entries.retain(|e| e.url != url);
+            if index.entries.len() != before {
+                let _ = std::fs::write(
+                    f.path(),
+                    serde_json::to_string_pretty(&index).unwrap_or_default(),
+                );
+                touched = true;
+            }
+        }
     }
-    let mut index = CacheIndex {
-        entries: load_cache_index(feed_url),
-    };
-    let before = index.entries.len();
-    index.entries.retain(|e| e.url != url);
-    if index.entries.len() == before {
-        return;
+    if touched {
+        cleanup_orphan_cache_files();
     }
-    let _ = std::fs::write(
-        cache_index_path(feed_url),
-        serde_json::to_string_pretty(&index).unwrap_or_default(),
-    );
-    cleanup_orphan_cache_files();
 }
 
 /// Delete cached image files that are no longer referenced by any `index_*.json`.
@@ -1031,29 +1176,36 @@ fn cleanup_orphan_cache_files() {
 /// app stopped listening.
 fn stream_cached_wallpapers(
     entries: Vec<CacheIndexEntry>,
+    feed_total: usize,
     cancel: &AtomicBool,
     tx: &Sender<NetMsg>,
 ) -> bool {
-    let total = entries.len();
+    let cached_total = entries.len();
     for (index, e) in entries.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return false;
         }
         let path = cache_dir().join(&e.file);
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
-        // Cache files hold the original downloaded bytes; decode them the
-        // same way as a fresh download (old "shown_*.png" entries still work).
-        let Ok(item) = decode_image(e.url.clone(), e.title.clone(), e.copyright.clone(), bytes)
-        else {
-            continue;
-        };
+        if let Ok(bytes) = std::fs::read(&path) {
+            // Cache files hold the original downloaded bytes; decode them the
+            // same way as a fresh download (old "shown_*.png" entries still work).
+            if let Ok(item) = decode_image(e.url.clone(), e.title.clone(), e.copyright.clone(), bytes) {
+                if tx
+                    .send(NetMsg::CachedEntry {
+                        wallpaper: item.into_wallpaper(),
+                        index,
+                        total: cached_total,
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
         if tx
-            .send(NetMsg::CachedEntry {
-                wallpaper: item.into_wallpaper(),
-                index,
-                total,
+            .send(NetMsg::Progress {
+                done: index + 1,
+                total: feed_total,
             })
             .is_err()
         {
@@ -1175,10 +1327,11 @@ fn set_monitor_wallpaper(
     Err("Per-monitor wallpapers only work on Windows.".to_string())
 }
 
-/// Point Windows at the photo. When we kept the source file's original bytes
-/// we apply those untouched (exact colour); otherwise we write the shrunk
-/// copy as a high-quality JPEG (fast to encode, unlike a 2560x1440 PNG which
-/// took seconds and froze the window while it saved).
+/// Point Windows at the photo. When the source file is already within the cap
+/// and Windows can use it (JPEG/PNG/BMP), the original bytes are applied
+/// untouched (exact colour); otherwise the file is decoded, shrunk to the cap
+/// and written as a high-quality JPEG (fast to encode, unlike a 2560x1440 PNG
+/// which took seconds and froze the window while it saved).
 /// With `monitor`, only that screen changes; otherwise all displays do.
 /// On other platforms this only reports what it would do.
 fn apply_wallpaper(
@@ -1186,29 +1339,35 @@ fn apply_wallpaper(
     fit: WallpaperFit,
     monitor: Option<&MonitorInfo>,
 ) -> Result<String, String> {
-    let path = match &w.original_bytes {
-        Some(bytes) => {
-            let p = wallpaper_dir().join(format!("current.{}", extension_of(bytes)));
-            std::fs::write(&p, bytes)
-                .map_err(|e| format!("Could not save wallpaper file: {e}"))?;
-            p
-        }
-        None => {
-            let p = wallpaper_dir().join("current.jpg");
-            let [cw, ch] = w.image.size;
-            let mut rgb = Vec::with_capacity(cw * ch * 3);
-            for c in &w.image.pixels {
-                rgb.extend_from_slice(&[c.r(), c.g(), c.b()]);
-            }
-            let file = std::fs::File::create(&p)
-                .map_err(|e| format!("Could not save wallpaper file: {e}"))?;
-            let mut writer = std::io::BufWriter::new(file);
-            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92);
-            encoder
-                .encode(&rgb, cw as u32, ch as u32, image::ExtendedColorType::Rgb8)
-                .map_err(|e| format!("Could not save wallpaper file: {e}"))?;
-            p
-        }
+    let windows_ok = matches!(extension_of(w.source_bytes.as_slice()), "jpg" | "png" | "bmp");
+    let needs_shrink = w.orig_w > 2560 || w.orig_h > 1440 || !windows_ok;
+    let path = if !needs_shrink {
+        let p = wallpaper_dir().join(format!(
+            "current.{}",
+            extension_of(w.source_bytes.as_slice())
+        ));
+        std::fs::write(&p, w.source_bytes.as_slice())
+            .map_err(|e| format!("Could not save wallpaper file: {e}"))?;
+        p
+    } else {
+        let p = wallpaper_dir().join("current.jpg");
+        let dyn_img = image::load_from_memory(w.source_bytes.as_slice())
+            .map_err(|e| format!("Bad image: {e}"))?;
+        let img = if w.orig_w > 2560 || w.orig_h > 1440 {
+            dyn_img.thumbnail(2560, 1440)
+        } else {
+            dyn_img
+        };
+        let rgb = img.to_rgb8();
+        let (cw, ch) = (rgb.width(), rgb.height());
+        let file = std::fs::File::create(&p)
+            .map_err(|e| format!("Could not save wallpaper file: {e}"))?;
+        let mut writer = std::io::BufWriter::new(file);
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, 92);
+        encoder
+            .encode(rgb.as_raw(), cw, ch, image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("Could not save wallpaper file: {e}"))?;
+        p
     };
 
     // A single monitor goes through the per-monitor interface so the other
@@ -2523,6 +2682,53 @@ fn draw_rss(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
     }
 }
 
+/// Rounded progress track with an accent fill for `frac` (0..=1).
+fn paint_progress_bar(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    frac: f32,
+    p: &Palette,
+) {
+    let radius = rect.height() / 2.0;
+    painter.rect_filled(rect, radius, p.border);
+    let frac = frac.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let w = (rect.width() * frac).max(rect.height()).min(rect.width());
+        let fill = egui::Rect::from_min_size(rect.min, egui::vec2(w, rect.height()));
+        painter.rect_filled(fill, radius, p.accent);
+    }
+}
+
+/// Download (arrow into a tray) for the All Images confirmation dialog.
+fn draw_download_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height()) * 0.26;
+    let stroke = egui::Stroke::new(2.2_f32, color);
+    // Shaft and arrow head pointing down.
+    painter.line_segment(
+        [egui::pos2(c.x, c.y - s * 1.1), egui::pos2(c.x, c.y + s * 0.45)],
+        stroke,
+    );
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(c.x - s * 0.55, c.y - s * 0.1),
+            egui::pos2(c.x, c.y + s * 0.48),
+            egui::pos2(c.x + s * 0.55, c.y - s * 0.1),
+        ],
+        stroke,
+    ));
+    // Open tray under the arrow.
+    painter.add(egui::Shape::line(
+        vec![
+            egui::pos2(c.x - s * 0.95, c.y + s * 0.65),
+            egui::pos2(c.x - s * 0.95, c.y + s * 1.15),
+            egui::pos2(c.x + s * 0.95, c.y + s * 1.15),
+            egui::pos2(c.x + s * 0.95, c.y + s * 0.65),
+        ],
+        stroke,
+    ));
+}
+
 /// 32x32 close (X) button used in the dialog header.
 fn icon_x_button(ui: &mut egui::Ui) -> egui::Response {
     let p = palette(ui);
@@ -2650,6 +2856,10 @@ struct DailyDesktop {
     feed_library: Vec<FeedSource>,
     active_feed: Option<usize>,
     fetching: bool,
+    /// Progress of the active load (pictures handled so far / total).
+    fetch_progress: Option<(usize, usize)>,
+    /// Full-size picture decoded for the preview card only.
+    preview: Option<PreviewCache>,
     /// Clear the current list when the first image of the active fetch arrives.
     replacing_list_for_fetch: bool,
     /// Whether the saved-from-disk pictures of the active fetch started showing.
@@ -2707,6 +2917,8 @@ struct DailyDesktop {
     next_slide: Instant,
     /// Add-feed popup state and its form fields.
     show_add_feed: bool,
+    /// Confirmation before All Images downloads the pictures not cached yet.
+    all_images_prompt: Option<AllImagesPrompt>,
     new_source_name: String,
     new_source_url: String,
     /// Add-a-feed dialog: request the first focus on the next frame.
@@ -2802,13 +3014,16 @@ impl DailyDesktop {
                 });
             }
         }
+        // The virtual All Images gallery is always present and always last.
+        ensure_all_feed_last(&mut feed_library);
         let gallery_chosen = saved
             .as_ref()
             .map(|s| s.gallery_chosen)
             .unwrap_or(false);
         let saved_active = saved
             .as_ref()
-            .and_then(|s| s.active_feed.clone())
+            .and_then(|s| s.active_feed.as_deref())
+            .filter(|u| *u != ALL_SOURCE)
             .and_then(|u| feed_library.iter().position(|f| f.url == u));
         let active_feed = if feed_library.is_empty() {
             None
@@ -2846,6 +3061,8 @@ impl DailyDesktop {
             feed_library,
             active_feed,
             fetching: false,
+            fetch_progress: None,
+            preview: None,
             replacing_list_for_fetch: false,
             cached_list_started: false,
             preserve_selected_title: None,
@@ -2885,6 +3102,7 @@ impl DailyDesktop {
             slide_secs,
             next_slide: Instant::now() + Duration::from_secs(slide_secs),
             show_add_feed: false,
+            all_images_prompt: None,
             new_source_name: String::new(),
             new_source_url: String::new(),
             add_feed_focus_pending: false,
@@ -3156,14 +3374,18 @@ impl DailyDesktop {
 
     /// Add or find the "My images" library entry.
     fn ensure_local_source(&mut self) -> usize {
-        if let Some(i) = self.feed_library.iter().position(|f| f.url == LOCAL_SOURCE) {
-            return i;
+        if !self.feed_library.iter().any(|f| f.url == LOCAL_SOURCE) {
+            self.feed_library.push(FeedSource {
+                name: "My images".to_string(),
+                url: LOCAL_SOURCE.to_string(),
+            });
         }
-        self.feed_library.push(FeedSource {
-            name: "My images".to_string(),
-            url: LOCAL_SOURCE.to_string(),
-        });
-        self.feed_library.len() - 1
+        // Adding a gallery must never push All Images out of the last slot.
+        ensure_all_feed_last(&mut self.feed_library);
+        self.feed_library
+            .iter()
+            .position(|f| f.url == LOCAL_SOURCE)
+            .unwrap_or(0)
     }
 
     /// Ask for pictures from this PC and switch to them. Kept deliberately
@@ -3245,8 +3467,9 @@ impl DailyDesktop {
             return;
         }
         let wp = self.wallpapers.remove(idx);
+        self.clear_preview();
         let title = wp.title.clone();
-        if let Some(tex) = wp.texture {
+        if let Some(tex) = wp.thumb_texture {
             self.retired_textures.push(tex);
         }
         if let Some(url) = wp.url {
@@ -3270,12 +3493,79 @@ impl DailyDesktop {
     }
 
     /// Retire existing wallpaper textures to be freed on the next frame, then
-    /// clear the list.
+    /// clear the list (and the full-size preview texture).
     fn clear_wallpapers(&mut self) {
+        self.clear_preview();
         for wp in self.wallpapers.drain(..) {
-            if let Some(tex) = wp.texture {
+            if let Some(tex) = wp.thumb_texture {
                 self.retired_textures.push(tex);
             }
+        }
+    }
+
+    /// Release the decoded full-size preview texture.
+    fn clear_preview(&mut self) {
+        if let Some(old) = self.preview.take() {
+            self.retired_textures.push(old.texture);
+        }
+    }
+
+    /// Decode and upload the full-size picture only for the previewed item,
+    /// retiring the previous one when the selection changes.
+    fn preview_texture(
+        &mut self,
+        ctx: &egui::Context,
+        idx: usize,
+    ) -> Result<TextureHandle, String> {
+        let key = {
+            let w = self
+                .wallpapers
+                .get(idx)
+                .ok_or_else(|| "No picture selected.".to_string())?;
+            Arc::clone(&w.source_bytes)
+        };
+        if let Some(p) = &self.preview {
+            if p.index == idx && Arc::ptr_eq(&p.source, &key) {
+                return Ok(p.texture.clone());
+            }
+        }
+        let image = decode_full_image(&key)?;
+        if let Some(old) = self.preview.take() {
+            self.retired_textures.push(old.texture);
+        }
+        let texture = ctx.load_texture(
+            format!("preview_{idx}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.preview = Some(PreviewCache {
+            index: idx,
+            source: key,
+            texture: texture.clone(),
+        });
+        Ok(texture)
+    }
+
+    /// Switch to the virtual All Images gallery. When some pictures are not
+    /// cached yet, ask first (count + approximate size); when everything is
+    /// already saved, open it immediately without a prompt.
+    fn request_all_images(&mut self) {
+        match all_images_summary() {
+            Ok(summary) if summary.missing == 0 => {
+                self.all_images_prompt = None;
+                self.gallery_chosen = true;
+                if let Some(idx) = self.feed_library.iter().position(|f| f.url == ALL_SOURCE) {
+                    self.open_gallery(Some(idx));
+                }
+            }
+            Ok(summary) => {
+                self.all_images_prompt = Some(AllImagesPrompt {
+                    total: summary.total,
+                    missing: summary.missing,
+                    approx_bytes: summary.approx_bytes,
+                });
+            }
+            Err(e) => self.say(format!("Could not read the galleries: {e}")),
         }
     }
 
@@ -3418,9 +3708,12 @@ impl DailyDesktop {
             interval_min: self.interval_min,
             feed_url: String::new(),
             feed_library: self.feed_library.clone(),
+            // The virtual All Images entry is never restored across restarts:
+            // it starts on the regular gallery so any download can be confirmed.
             active_feed: self
                 .active_feed
-                .map(|i| self.feed_library[i].url.clone()),
+                .map(|i| self.feed_library[i].url.clone())
+                .filter(|u| u != ALL_SOURCE),
             selected: self.selected,
             start_with_windows: self.start_with_windows,
             window_size,
@@ -3481,13 +3774,16 @@ impl DailyDesktop {
         self.net_rx = Some(rx);
         self.fetch_cancel = Some(Arc::clone(&cancel));
         self.fetching = true;
+        self.fetch_progress = None;
         self.replacing_list_for_fetch = true;
         self.cached_list_started = false;
         self.last_feed_check = Some(Instant::now());
         self.pending_feed.clear();
         self.pending_feed_urls.clear();
         self.pending_feed_url = url.clone();
-        if let Some(file) = url.strip_prefix(SAMPLE_PREFIX) {
+        if url == ALL_SOURCE {
+            self.say("Loading All Images…".to_string());
+        } else if let Some(file) = url.strip_prefix(SAMPLE_PREFIX) {
             let label = self
                 .feed_library
                 .iter()
@@ -3508,6 +3804,7 @@ impl DailyDesktop {
         }
         self.net_rx = None;
         self.fetching = false;
+        self.fetch_progress = None;
         self.replacing_list_for_fetch = false;
         self.cached_list_started = false;
         self.preserve_selected_title = None;
@@ -3533,6 +3830,7 @@ impl DailyDesktop {
         self.net_rx = Some(rx);
         self.fetch_cancel = Some(Arc::clone(&cancel));
         self.fetching = true;
+        self.fetch_progress = None;
         self.replacing_list_for_fetch = true;
         self.cached_list_started = false;
         self.last_feed_check = Some(Instant::now());
@@ -3560,6 +3858,7 @@ impl DailyDesktop {
         self.net_rx = Some(rx);
         self.fetch_cancel = Some(Arc::clone(&cancel));
         self.fetching = true;
+        self.fetch_progress = None;
         self.replacing_list_for_fetch = true;
         self.cached_list_started = false;
         self.pending_feed.clear();
@@ -3662,7 +3961,7 @@ impl DailyDesktop {
                             .position(|w| w.url.as_deref() == Some(u))
                     }) {
                         Some(i) => {
-                            if let Some(tex) = self.wallpapers[i].texture.take() {
+                            if let Some(tex) = self.wallpapers[i].thumb_texture.take() {
                                 self.retired_textures.push(tex);
                             }
                             self.wallpapers[i] = wp;
@@ -3678,6 +3977,10 @@ impl DailyDesktop {
                     }
                     self.say(format!("Image {done} of {total} ready…"));
                     one_per_frame = self.window_visible;
+                    ctx.request_repaint();
+                }
+                Ok(NetMsg::Progress { done, total }) => {
+                    self.fetch_progress = Some((done, total));
                     ctx.request_repaint();
                 }
                 Ok(NetMsg::FeedEntries(urls)) => {
@@ -3746,6 +4049,7 @@ impl DailyDesktop {
                     self.replacing_list_for_fetch = false;
                     self.preserve_selected_title = None;
                     self.fetching = false;
+                    self.fetch_progress = None;
                     self.net_rx = None;
                     self.fetch_cancel = None;
                     self.last_feed_check = Some(Instant::now());
@@ -3760,6 +4064,7 @@ impl DailyDesktop {
                     self.replacing_list_for_fetch = false;
                     self.preserve_selected_title = None;
                     self.fetching = false;
+                    self.fetch_progress = None;
                     self.net_rx = None;
                     self.fetch_cancel = None;
                     break;
@@ -3884,7 +4189,25 @@ impl DailyDesktop {
         };
 
         if has_images {
-            let tex = self.wallpapers[self.selected].texture(ctx, self.selected);
+            let tex = match self.preview_texture(ctx, self.selected) {
+                Ok(tex) => tex,
+                Err(e) => {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(preview_w, preview_h),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, egui::Rounding::same(10.0), p.card);
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("Could not preview this picture: {e}"),
+                        regular(13.0),
+                        p.danger,
+                    );
+                    return;
+                }
+            };
             let title = self.wallpapers[self.selected].title.clone();
             let copyright = self.wallpapers[self.selected].copyright.clone();
             let gallery_name = self.current_gallery_name();
@@ -4000,6 +4323,22 @@ impl DailyDesktop {
                     regular(13.0),
                     p.secondary,
                 );
+                if let Some((done, total)) = self.fetch_progress {
+                    if total > 0 {
+                        let bar = egui::Rect::from_center_size(
+                            rect.center() + egui::vec2(0.0, 54.0),
+                            egui::vec2((preview_w * 0.55).clamp(140.0, 320.0), 6.0),
+                        );
+                        paint_progress_bar(ui.painter(), bar, done as f32 / total as f32, &p);
+                        ui.painter().text(
+                            rect.center() + egui::vec2(0.0, 72.0),
+                            egui::Align2::CENTER_CENTER,
+                            format!("{done} of {total}"),
+                            regular(11.0),
+                            p.secondary,
+                        );
+                    }
+                }
             } else {
                 // Nothing to show: a faded logo stands in for the picture.
                 let tex = self.ensure_logo_texture(ctx);
@@ -4122,13 +4461,24 @@ impl DailyDesktop {
                 },
             );
             if let Some(Some(i)) = chosen {
-                // The person picked a gallery: stop defaulting to the first one.
-                self.gallery_chosen = true;
-                // Swap to this source right away (the loading placeholder keeps
-                // the layout steady). Its saved images are decoded on a worker
-                // thread and appear as they are ready, followed by the fresh
-                // feed.
-                self.open_gallery(Some(i));
+                if self
+                    .feed_library
+                    .get(i)
+                    .map(|f| f.url == ALL_SOURCE)
+                    .unwrap_or(false)
+                {
+                    // All Images asks first when some pictures are not cached;
+                    // it sets gallery_chosen only once the switch happens.
+                    self.request_all_images();
+                } else {
+                    // The person picked a gallery: stop defaulting to the first one.
+                    self.gallery_chosen = true;
+                    // Swap to this source right away (the loading placeholder
+                    // keeps the layout steady). Its saved images are decoded on
+                    // a worker thread and appear as they are ready, followed by
+                    // the fresh feed.
+                    self.open_gallery(Some(i));
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let dots = dots_button(ui);
@@ -4143,7 +4493,11 @@ impl DailyDesktop {
                     egui::popup::PopupCloseBehavior::CloseOnClick,
                     |ui| {
                         ui.set_min_width(170.0);
-                        let can_remove = self.active_feed.is_some();
+                        let can_remove = self
+                            .active_feed
+                            .and_then(|i| self.feed_library.get(i))
+                            .map(|f| f.url != ALL_SOURCE)
+                            .unwrap_or(false);
                         if ui
                             .add_enabled(
                                 can_remove,
@@ -4201,6 +4555,37 @@ impl DailyDesktop {
                 );
             });
         });
+        if self.fetching {
+            if let Some((done, total)) = self.fetch_progress {
+                if total > 0 {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let text = if done >= total {
+                            format!("Finishing {total} picture(s)…")
+                        } else {
+                            format!("Loading {} of {}…", done, total)
+                        };
+                        ui.label(
+                            egui::RichText::new(text)
+                                .font(regular(12.0))
+                                .color(p.secondary),
+                        );
+                        ui.add_space(4.0);
+                        let bar_w = ui.available_width().clamp(60.0, 420.0);
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(bar_w, 6.0),
+                            egui::Sense::hover(),
+                        );
+                        paint_progress_bar(
+                            ui.painter(),
+                            bar_rect,
+                            done as f32 / total as f32,
+                            &p,
+                        );
+                    });
+                }
+            }
+        }
     }
 
     /// Filter chips + hint, then the thumbnail grid (3 rows max, thin
@@ -5297,7 +5682,9 @@ impl DailyDesktop {
                     name: name.clone(),
                     url: url.clone(),
                 });
-                self.active_feed = Some(self.feed_library.len() - 1);
+                // Keep the virtual All Images gallery in its last slot.
+                ensure_all_feed_last(&mut self.feed_library);
+                self.active_feed = self.feed_library.iter().position(|f| f.url == url);
                 self.favourites_view = false;
                 self.persist(self.cur_window_size);
                 self.say(format!("Added “{name}” to the library."));
@@ -5313,6 +5700,147 @@ impl DailyDesktop {
             self.feed_check = None;
             self.feed_check_rx = None;
             self.feed_check_due = None;
+        }
+    }
+
+    /// Confirmation shown when All Images contains pictures that are not
+    /// cached yet: dimmed background, centred card with the count and
+    /// approximate size, and Download all / Cancel.
+    fn all_images_modal(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.all_images_prompt else {
+            return;
+        };
+        let total = prompt.total;
+        let missing = prompt.missing;
+        let approx_mb = prompt.approx_bytes as f64 / (1024.0 * 1024.0);
+        let dark = ctx.style().visuals.dark_mode;
+        let p = Palette::of(dark);
+
+        // Dim the app and block pointer input behind the dialog.
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("all_images_dim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    Color32::from_black_alpha(if dark { 140 } else { 97 }),
+                );
+            });
+
+        let mut do_confirm = false;
+        let mut do_cancel = false;
+        egui::Area::new(egui::Id::new("all_images_dialog"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let mut r_confirm: Option<egui::Response> = None;
+                let mut r_cancel: Option<egui::Response> = None;
+                egui::Frame::none()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .rounding(10.0)
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 16.0),
+                        blur: 48.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(89),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(440.0);
+                        egui::Frame::none()
+                            .inner_margin(egui::Margin {
+                                left: 20.0,
+                                right: 20.0,
+                                top: 16.0,
+                                bottom: 16.0,
+                            })
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(36.0, 36.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(icon_rect, 8.0, p.accent);
+                                    draw_download_icon(ui.painter(), icon_rect, p.on_accent);
+                                    ui.add_space(10.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Download all images")
+                                                .font(semibold(18.0))
+                                                .color(p.text),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "All Images combines every gallery in one list.",
+                                            )
+                                            .font(regular(12.0))
+                                            .color(p.secondary),
+                                        );
+                                    });
+                                });
+                                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "All Images contains {total} pictures (±{approx_mb:.1} MB). Download all pictures now?"
+                                    ))
+                                    .font(regular(14.0))
+                                    .color(p.text),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{missing} of {total} pictures are not saved yet; the rest come from the cache."
+                                    ))
+                                    .font(regular(12.0))
+                                    .color(p.secondary),
+                                );
+                            });
+                        ui.separator();
+                        egui::Frame::none()
+                            .fill(p.bg)
+                            .rounding(egui::Rounding {
+                                nw: 0.0,
+                                ne: 0.0,
+                                sw: 10.0,
+                                se: 10.0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(20.0, 14.0))
+                            .show(ui, |ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        r_confirm = Some(text_button(ui, "Download all", true));
+                                        ui.add_space(8.0);
+                                        r_cancel = Some(text_button(ui, "Cancel", false));
+                                    },
+                                );
+                            });
+                    });
+                if r_confirm.as_ref().map(|r| r.clicked()).unwrap_or(false) {
+                    do_confirm = true;
+                }
+                if r_cancel.as_ref().map(|r| r.clicked()).unwrap_or(false) {
+                    do_cancel = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    do_cancel = true;
+                }
+            });
+
+        if do_confirm {
+            self.all_images_prompt = None;
+            self.gallery_chosen = true;
+            if let Some(idx) = self.feed_library.iter().position(|f| f.url == ALL_SOURCE) {
+                self.open_gallery(Some(idx));
+            }
+        } else if do_cancel {
+            // Cancel keeps the current gallery untouched.
+            self.all_images_prompt = None;
         }
     }
 
@@ -5378,7 +5906,7 @@ impl eframe::App for DailyDesktop {
             self.hide_frames -= 1;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
-        if self.show_add_feed {
+        if self.show_add_feed || self.all_images_prompt.is_some() {
             // The modal owns the input: don't let the page scroll behind it.
             ctx.input_mut(|i| {
                 i.raw_scroll_delta = egui::Vec2::ZERO;
@@ -5705,8 +6233,9 @@ impl eframe::App for DailyDesktop {
                 }
             });
 
-        // Add-a-feed modal dialog.
+        // Add-a-feed and All Images confirmation dialogs.
         self.add_feed_modal(ctx);
+        self.all_images_modal(ctx);
     }
 }
 
@@ -5715,14 +6244,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_yogya_feed_without_truncation() {
-        let raw = include_str!("../../Gallery/yogya.json");
+    fn parses_merged_yogyakarta_gallery() {
+        let raw = include_str!("../../Gallery/03 Borobudur - Yogyakarta - Prambanan.json");
         let v: serde_json::Value = serde_json::from_str(raw).expect("valid json");
         let entries = parse_feed_entries(&v).expect("parsed entries");
-        assert_eq!(entries.len(), 9);
-        assert_eq!(entries[0].title, "Pengrajin Wayang Imogiri");
-        assert_eq!(entries[8].title, "Warungboto");
-        assert_eq!(entries[8].copyright, "Fikry Aulia Rahman");
+        assert_eq!(entries.len(), 11);
+        assert_eq!(entries[0].title, "Sunrise - Borobudur 04");
+        assert_eq!(entries[2].title, "Pengrajin Wayang Imogiri");
+        assert_eq!(entries[2].copyright, "Fikry Aulia Rahman");
+        assert_eq!(entries[10].title, "Warungboto");
+        assert_eq!(entries[10].copyright, "Fikry Aulia Rahman");
+        assert!(entries.iter().all(|e| e
+            .url
+            .starts_with("https://iqbalidol.github.io/Daily-Wallpaper/Gallery/Images/Borobudur%20-%20Yogyakarta%20-%20Prambanan/")));
+    }
+
+    #[test]
+    fn bundled_galleries_have_fifty_unique_pictures() {
+        let mut seen = std::collections::HashSet::new();
+        for (_, bytes) in PAYLOAD_FEEDS.iter() {
+            let v: serde_json::Value =
+                serde_json::from_slice(bytes).expect("valid bundled gallery json");
+            for e in parse_feed_entries(&v).expect("parsed entries") {
+                assert!(seen.insert(e.url.clone()), "duplicate url {}", e.url);
+            }
+        }
+        assert_eq!(seen.len(), 50);
     }
 
     /// Exercises the real per-monitor COM call by re-applying the picture
