@@ -2263,6 +2263,7 @@ enum Icon {
     ChevronLeft,
     ChevronRight,
     Check,
+    Shuffle,
 }
 
 fn paint_icon(
@@ -2383,6 +2384,33 @@ fn paint_icon(
             ],
             stroke,
         ),
+        Icon::Shuffle => {
+            let pt = |x: f32, y: f32| center + egui::vec2(x * s, y * s);
+            line(
+                vec![
+                    pt(-0.85, -0.45),
+                    pt(-0.35, -0.45),
+                    pt(0.35, 0.45),
+                    pt(0.78, 0.45),
+                ],
+                stroke,
+            );
+            line(
+                vec![
+                    pt(-0.85, 0.45),
+                    pt(-0.35, 0.45),
+                    pt(0.35, -0.45),
+                    pt(0.78, -0.45),
+                ],
+                stroke,
+            );
+            for y in [-0.45_f32, 0.45] {
+                line(
+                    vec![pt(0.42, y - 0.3), pt(0.82, y), pt(0.42, y + 0.3)],
+                    stroke,
+                );
+            }
+        }
     }
     let _ = pos2;
 }
@@ -2538,6 +2566,79 @@ fn dots_button(ui: &mut egui::Ui) -> egui::Response {
     }
     focus_outline(ui, &resp, 6.0, p);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 32x32 button with crossed arrows to shuffle the current gallery order.
+fn shuffle_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let p = palette(ui);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), sense);
+    let fill = if resp.hovered() && enabled {
+        p.hover
+    } else {
+        p.card
+    };
+    ui.painter()
+        .rect(rect, 6.0, fill, egui::Stroke::new(1.0_f32, p.border));
+    let color = if enabled {
+        p.text
+    } else {
+        p.secondary.gamma_multiply(0.5)
+    };
+    paint_icon(ui.painter(), Icon::Shuffle, rect.center(), 16.0, color);
+    if resp.clicked() {
+        resp.request_focus();
+    }
+    focus_outline(ui, &resp, 6.0, p);
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
+}
+
+/// Tiny xorshift generator so Shuffle needs no extra crate dependency.
+struct ShuffleRng(u64);
+
+impl ShuffleRng {
+    fn from_clock() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seed = nanos
+            ^ (std::ptr::addr_of!(nanos) as usize as u64).rotate_left(17)
+            ^ 0x9e37_79b9_7f4a_7c15;
+        Self(if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed })
+    }
+
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        if n <= 1 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i + 1);
+            items.swap(i, j);
+        }
+    }
 }
 
 /// A dropdown control (32 px tall, card background, 1px border, chevron on
@@ -3345,6 +3446,36 @@ impl DailyDesktop {
             return;
         }
         self.selected = (self.selected as i64 + dir).rem_euclid(n) as usize;
+    }
+
+    /// Randomize the current gallery's display and slideshow order without
+    /// touching the gallery data. The selected picture stays selected.
+    fn shuffle_wallpapers(&mut self) {
+        if self.wallpapers.len() < 2 {
+            self.say(if self.wallpapers.is_empty() {
+                "Nothing to shuffle yet."
+            } else {
+                "Need at least 2 pictures to shuffle."
+            });
+            return;
+        }
+        let mut rng = ShuffleRng::from_clock();
+        let selected = self.wallpapers.remove(self.selected);
+        rng.shuffle(&mut self.wallpapers);
+        let pos = rng.below(self.wallpapers.len() + 1);
+        self.wallpapers.insert(pos, selected);
+        self.selected = pos;
+        // The full-size preview is still the same picture; keep it cached
+        // under its new index instead of decoding it again.
+        if let Some(p) = &mut self.preview {
+            if Arc::ptr_eq(&p.source, &self.wallpapers[pos].source_bytes) {
+                p.index = pos;
+            }
+        }
+        self.say(format!(
+            "Gallery shuffled ({} pictures).",
+            self.wallpapers.len()
+        ));
     }
 
     fn is_favorite(&self, url: &str) -> bool {
@@ -4435,7 +4566,7 @@ impl DailyDesktop {
             );
             let current_name = self.current_gallery_name();
             let drop_w =
-                (ui.available_width() - 64.0 - 32.0 - 16.0).clamp(120.0, 240.0);
+                (ui.available_width() - 64.0 - 32.0 - 16.0 - 40.0 - 8.0).clamp(120.0, 240.0);
             let chosen = dropdown(
                 ui,
                 egui::Id::new("feed_dd"),
@@ -4553,6 +4684,17 @@ impl DailyDesktop {
                         }
                     },
                 );
+                ui.add_space(8.0);
+                let can_shuffle = self.wallpapers.len() >= 2;
+                let shuffle = shuffle_button(ui, can_shuffle);
+                let shuffle = if can_shuffle {
+                    shuffle.on_hover_text("Shuffle gallery order")
+                } else {
+                    shuffle.on_hover_text("Need at least 2 pictures to shuffle.")
+                };
+                if shuffle.clicked() && can_shuffle {
+                    self.shuffle_wallpapers();
+                }
             });
         });
         if self.fetching {
